@@ -6,6 +6,7 @@
 #include "NBinning.h"
 #include "NBinningPoint.h"
 #include "NTreeBranch.h"
+#include "NParameterRanges.h"
 
 namespace Ndmspc {
 
@@ -211,7 +212,27 @@ class NStorageTree : public TObject {
    */
   void SetOutputs(TMap * outputs) { fOutputs = outputs; }
 
+  /**
+   * @brief Get the min/max every parameter covered while this tree was filled.
+   *
+   * Recorded on every fill from the point's parameters, merged when worker trees are combined and
+   * written beside the tree. Null-safe: the object always exists once the storage tree is, and is
+   * simply empty for a file written before ranges were recorded.
+   *
+   * @return Pointer to the ranges object.
+   */
+  NParameterRanges * GetParameterRanges() const { return fParameterRanges; }
+
+  /**
+   * @brief Set the ranges object.
+   * @param ranges Pointer to NParameterRanges.
+   */
+  void SetParameterRanges(NParameterRanges * ranges) { fParameterRanges = ranges; }
+
   protected:
+  /// @brief Extend the recorded parameter ranges from the current point's parameters.
+  void RecordParameterRanges();
+
   std::string                        fFileName{"ngnt.root"}; ///< Current filename
   TFile *                            fFile{nullptr};         ///<! Current file
   TTree *                            fTree{nullptr};         ///<! TTree container
@@ -220,6 +241,8 @@ class NStorageTree : public TObject {
   std::map<std::string, NTreeBranch> fBranchesMap;           ///< Branches map
   TMap *                             fOutputs;               ///<! Output objects map
   NBinning *                         fBinning{nullptr};      ///< Binning object
+  NParameterRanges *                 fParameterRanges{nullptr};     ///< Parameter min/max, stored beside the tree
+  Bool_t                             fOwnsParameterRanges{kTRUE};  ///< False when the file's user info owns them
 
   /// \cond CLASSIMP
   ClassDef(NStorageTree, 1);

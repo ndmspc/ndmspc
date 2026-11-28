@@ -63,10 +63,15 @@
 #include <fstream>
 #elif defined(__APPLE__)
 #include <ifaddrs.h>
-// net/if.h defines struct if_msghdr2 (what NET_RT_IFLIST2 returns) and net/if_var.h the
-// struct if_data64 it carries; sys/socket.h has NET_RT_IFLIST2 itself.
+// Each symbol comes from its own header, checked against the SDK:
+//   net/if.h        struct if_msghdr2, IFNAMSIZ, if_indextoname()
+//   net/if_var.h    struct if_data64 (the 64-bit ifi_ibytes/ifi_obytes it carries)
+//   net/route.h     RTM_IFINFO2 (the record type to keep); it is *not* in net/if.h
+//   sys/socket.h    CTL_NET, PF_ROUTE, NET_RT_IFLIST2
+//   sys/sysctl.h    sysctl(), sysctlbyname()
 #include <net/if.h>
 #include <net/if_var.h>
+#include <net/route.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
