@@ -19,6 +19,7 @@
 #include "ndmspc/core/NUtils.h"
 #include "ndmspc/core/NGnTree.h"
 #include "ndmspc/core/NParameters.h"
+#include "ndmspc/core/NParameterRanges.h"
 #include "ndmspc/core/NLogger.h"
 #include "ndmspc/core/NSystematicsStats.h"
 #include "ndmspc/hep/NAnalysisFunctions.h"
@@ -600,6 +601,75 @@ void NAnalysisUtils::ProcessSystematics(const std::string & cfgFile)
   }
 
   NLogInfo("Parameters in the input file (filtered): %s", Ndmspc::NUtils::Join(myParNames, ',').c_str());
+
+  // A parameter without an explicit `histo` is sized from the range the input tree recorded while it
+  // was filled, so a config states only what to accumulate.
+  Ndmspc::NParameterRanges * ranges = ngntIn->GetParameterRanges();
+
+  // How many bins an auto-ranged histogram gets: `histoBins` sets it for every parameter, and a
+  // parameter's own `bins` overrides that.
+  int defaultBins = 100;
+  if (cfg.contains("histoBins")) {
+    if (cfg["histoBins"].is_number_integer()) {
+      defaultBins = cfg["histoBins"].get<int>();
+    }
+    else {
+      NLogWarning("'histoBins' is not an integer, using %d", defaultBins);
+    }
+  }
+
+  for (auto it = myParNames.begin(); it != myParNames.end();) {
+    const std::string name = *it;
+    if (cfg["parameter"][name].contains("histo")) {
+      ++it;
+      continue;
+    }
+
+    if (ranges == nullptr || !ranges->Has(name)) {
+      NLogError("Parameter '%s' has no 'histo' and the input file records no range for it. Give a 'histo' "
+                "or re-import the input so the ranges are recorded. Skipping the parameter.",
+                name.c_str());
+      it = myParNames.erase(it);
+      continue;
+    }
+
+    int nBins = defaultBins;
+    if (cfg["parameter"][name].contains("bins")) {
+      if (cfg["parameter"][name]["bins"].is_number_integer()) {
+        nBins = cfg["parameter"][name]["bins"].get<int>();
+      }
+      else {
+        NLogWarning("Parameter '%s': 'bins' is not an integer, using %d", name.c_str(), defaultBins);
+      }
+    }
+    if (nBins < 1) {
+      NLogError("Parameter '%s': 'bins' must be at least 1 (got %d), using 1", name.c_str(), nBins);
+      nBins = 1;
+    }
+
+    const double min = ranges->GetMin(name);
+    const double max = ranges->GetMax(name);
+
+    // Padding keeps the extreme values off the histogram's edge bins, where they would be hard to see.
+    // A parameter that never varied has no span to pad, so it gets a small window around its value.
+    const double span = max - min;
+    double       lo   = min;
+    double       hi   = max;
+    if (span > 0.0) {
+      lo = min - 0.05 * span;
+      hi = max + 0.05 * span;
+    }
+    else {
+      const double pad = std::abs(min) > 0.0 ? 0.05 * std::abs(min) : 0.5;
+      lo               = min - pad;
+      hi               = max + pad;
+    }
+
+    NLogInfo("Parameter '%s': no 'histo', using the recorded range [%.6g, %.6g] -> [%.6g, %.6g] in %d bins",
+             name.c_str(), min, max, lo, hi, nBins);
+    cfg["parameter"][name]["histo"] = json::array({nBins, lo, hi});
+    ++it;
+  }
 
   std::vector<std::string> parNames;
   for (auto & name : myParNames) {

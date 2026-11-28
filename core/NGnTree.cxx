@@ -1903,6 +1903,16 @@ NGnNavigator * NGnTree::GetResourceStatisticsNavigator(std::string binningName, 
   return ngnt2->Reshape("default", levels, level, ranges, rangesBase);
 }
 
+NParameterRanges * NGnTree::GetParameterRanges() const
+{
+  ///
+  /// Get the parameter ranges recorded beside this tree
+  ///
+
+  if (fTreeStorage == nullptr) return nullptr;
+  return fTreeStorage->GetParameterRanges();
+}
+
 bool NGnTree::InitParameters(const std::vector<std::string> & paramNames)
 {
   ///

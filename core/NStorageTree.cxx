@@ -16,7 +16,7 @@ ClassImp(Ndmspc::NStorageTree);
 /// \endcond
 
 namespace Ndmspc {
-NStorageTree::NStorageTree(NBinning * binning) : TObject(), fBinning(binning)
+NStorageTree::NStorageTree(NBinning * binning) : TObject(), fBinning(binning), fParameterRanges(new NParameterRanges())
 {
   ///
   /// Constructor
@@ -28,6 +28,10 @@ NStorageTree::~NStorageTree()
   ///
   /// Destructor
   ///
+  // Only free the ranges when this object owns them. When they came from a file's user info that list
+  // owns them and frees them with the tree, so touching them here would be a double free.
+  if (fOwnsParameterRanges) SafeDelete(fParameterRanges);
+  fParameterRanges = nullptr;
 }
 
 void NStorageTree::Clear(Option_t * option)
@@ -45,6 +49,15 @@ void NStorageTree::Clear(Option_t * option)
       fFile = nullptr;
     }
     fTree = nullptr;
+    // The tree (and with it any ranges object in its user info) is gone. Recreate an owned, empty one
+    // rather than leaving a dangling pointer behind.
+    if (!fOwnsParameterRanges) {
+      fParameterRanges     = new NParameterRanges();
+      fOwnsParameterRanges = kTRUE;
+    }
+    else if (fParameterRanges) {
+      fParameterRanges->ClearRanges();
+    }
   }
   fBranchesMap.clear();
   fFileName = "ngnt.root";
@@ -186,6 +199,18 @@ bool NStorageTree::SetFileTree(TFile * file, TTree * tree)
     fFileName = fFile->GetName();
   }
   fTree = tree;
+
+  // The parameter ranges are written beside the tree (user info slot 2). A file written before they
+  // were recorded simply has no such object, which leaves the ranges empty rather than failing.
+  if (fTree->GetUserInfo()) {
+    NParameterRanges * ranges = dynamic_cast<NParameterRanges *>(fTree->GetUserInfo()->At(2));
+    if (ranges != nullptr && ranges != fParameterRanges) {
+      // The user info list owns this object and frees it with the tree, so this instance must not.
+      if (fOwnsParameterRanges) SafeDelete(fParameterRanges);
+      fParameterRanges     = ranges;
+      fOwnsParameterRanges = kFALSE;
+    }
+  }
   // print prefix and postfix
   return true;
 }
@@ -271,6 +296,9 @@ Int_t NStorageTree::Fill(NBinningPoint * point, NStorageTree * hnstIn, bool igno
     }
   }
 
+  // Record what this point's parameters covered before the point is filled (filling resets them).
+  RecordParameterRanges();
+
   Long64_t bin = point->Fill(ignoreFilledCheck);
   if (bin < 0 && ignoreFilledCheck == false) {
     // fBinning->GetDefinition()->GetContent()->SetBinContent(point->GetStorageCoords(), point->GetEntryNumber());
@@ -322,6 +350,38 @@ Int_t NStorageTree::Fill(NBinningPoint * point, NStorageTree * hnstIn, bool igno
   return nBytes;
 }
 
+void NStorageTree::RecordParameterRanges()
+{
+  ///
+  /// Extend the recorded parameter ranges from the current point's parameters
+  ///
+  /// Runs for every filled entry, so the range is what the tree actually covered rather than a bound
+  /// some config guessed. A parameter a point never filled is skipped: NParameters keeps a placeholder
+  /// there, which would otherwise flatten the range to that placeholder.
+  ///
+
+  if (fParameterRanges == nullptr) return;
+
+  NTreeBranch * b = GetBranch("_params");
+  if (b == nullptr) return;
+
+  NParameters * params = dynamic_cast<NParameters *>(b->GetObject());
+  if (params == nullptr || params->GetHisto() == nullptr) return;
+
+  TH1D *       histo = params->GetHisto();
+  const Int_t  nbins = histo->GetNbinsX();
+  const TAxis * axis = histo->GetXaxis();
+  for (Int_t bin = 1; bin <= nbins; bin++) {
+    const char * name = axis->GetBinLabel(bin);
+    if (name == nullptr || *name == '\0') continue;
+
+    const Double_t value = histo->GetBinContent(bin);
+    if (!std::isfinite(value)) continue;
+
+    fParameterRanges->Add(name, value);
+  }
+}
+
 bool NStorageTree::Close(bool write, std::map<std::string, TList *> outputs)
 {
   ///
@@ -346,6 +406,29 @@ bool NStorageTree::Close(bool write, std::map<std::string, TList *> outputs)
       return false;
     }
     userInfo->Add(Clone());
+
+    // The parameter ranges sit beside the tree (user info slot 2) rather than inside NParameters, so a
+    // reader of the parameters does not carry them along. Snapshot first: fParameterRanges may be the
+    // very object an earlier read took from this same list.
+    if (fParameterRanges) {
+      NParameterRanges snapshot(*fParameterRanges);
+
+      TObject * previous = userInfo->FindObject(snapshot.GetName());
+      if (previous == nullptr) previous = userInfo->At(2);
+
+      if (previous != nullptr) {
+        userInfo->Remove(previous);
+        if (previous == fParameterRanges) {
+          // Detached from the list, so nobody else frees it: this instance keeps it from here on.
+          fOwnsParameterRanges = kTRUE;
+        }
+        else {
+          delete previous; // a stale copy from an earlier write of this tree
+        }
+      }
+
+      if (snapshot.GetNParameters() > 0) userInfo->Add(new NParameterRanges(snapshot));
+    }
 
     if (fFile) {
       fFile->cd();
@@ -512,6 +595,17 @@ Long64_t NStorageTree::Merge(TCollection * list)
   Long64_t nmerged = list->GetEntries();
   NLogTrace("NStorageTree::Merge: Merging %d trees into tree '%s' ...", list->GetEntries(), fTree->GetName());
   NLogTrace("NStorageTree::Merge: Merging %zu objects via NStorageTree::Merge ...", list->GetEntries());
+
+  // The ranges cover the whole tree, so they are the union of what every worker recorded — taken in
+  // one pass here rather than per filled point.
+  if (fParameterRanges) {
+    TIter                nextRanges(list);
+    NStorageTree *       rangesObj = nullptr;
+    while ((rangesObj = dynamic_cast<NStorageTree *>(nextRanges()))) {
+      if (rangesObj == this) continue;
+      if (rangesObj->GetParameterRanges()) fParameterRanges->Merge(rangesObj->GetParameterRanges());
+    }
+  }
 
   // Loop over all binning definitions in the list
   for (auto & kv : fBinning->GetDefinitions()) {
