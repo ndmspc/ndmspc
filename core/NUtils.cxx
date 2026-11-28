@@ -63,9 +63,13 @@
 #include <fstream>
 #elif defined(__APPLE__)
 #include <ifaddrs.h>
+// net/if.h defines struct if_msghdr2 (what NET_RT_IFLIST2 returns) and net/if_var.h the
+// struct if_data64 it carries; sys/socket.h has NET_RT_IFLIST2 itself.
 #include <net/if.h>
-#include <sys/types.h>
+#include <net/if_var.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
+#include <sys/types.h>
 #endif
 #ifdef WITH_PARQUET
 #include <arrow/api.h>
@@ -2729,6 +2733,16 @@ long NUtils::AvailableMemoryKb(const std::string & cgroupRoot, const std::string
 
   // Nothing limits it: the node's memory is what it may reach. A machine that will not say answers 0,
   // which a caller reads as no known maximum rather than as zero bytes.
+#if defined(__APPLE__)
+  // macOS has no /proc/meminfo and no cgroups, so reading the file below always answered 0 and every
+  // report showed a process ceiling of nothing. hw.memsize is the machine's memory, in bytes.
+  unsigned long long memsize = 0;
+  size_t             size    = sizeof(memsize);
+  if (sysctlbyname("hw.memsize", &memsize, &size, nullptr, 0) == 0 && memsize > 0) {
+    return static_cast<long>(memsize / 1024);
+  }
+  return 0;
+#else
   std::ifstream meminfo(memInfoPath);
   std::string   line;
   while (std::getline(meminfo, line)) {
@@ -2739,6 +2753,7 @@ long NUtils::AvailableMemoryKb(const std::string & cgroupRoot, const std::string
     break;
   }
   return 0;
+#endif
 }
 
 json NUtils::GetTFileIOStats()
@@ -2862,27 +2877,47 @@ json NUtils::GetNetDevStats()
   }
 
 #elif defined(__APPLE__)
-  struct ifaddrs * ifap = nullptr;
-  if (getifaddrs(&ifap) != 0) return out;
-  for (struct ifaddrs * ifa = ifap; ifa; ifa = ifa->ifa_next) {
-    if (!ifa->ifa_data) continue;
-    struct if_data * ifd = (struct if_data *)ifa->ifa_data;
-    if (!ifd) continue;
-    unsigned long long rx = (unsigned long long)ifd->ifi_ibytes;
-    unsigned long long tx = (unsigned long long)ifd->ifi_obytes;
-    json               iface;
-    iface["name"] = ifa->ifa_name ? ifa->ifa_name : std::string();
-    iface["rx"]   = rx;
-    iface["tx"]   = tx;
-    out["interfaces"].push_back(iface);
-    out["total_rx"] =
-        static_cast<unsigned long long>(out["total_rx"].is_null() ? 0ULL : out["total_rx"].get<unsigned long long>()) +
-        rx;
-    out["total_tx"] =
-        static_cast<unsigned long long>(out["total_tx"].is_null() ? 0ULL : out["total_tx"].get<unsigned long long>()) +
-        tx;
+  // getifaddrs() hands out `struct if_data`, whose ifi_ibytes/ifi_obytes are u_int32_t, so the
+  // counters wrap at 4 GiB: a busy interface reports a small number again, and a total summed from
+  // them can go backwards. The 64-bit values live in the `struct if_data64` of an
+  // RTM_IFINFO2/NET_RT_IFLIST2 record, which sysctl returns as a flat run of variable-length
+  // records.
+  int mib[] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0};
+  size_t len = 0;
+  if (sysctl(mib, 6, nullptr, &len, nullptr, 0) != 0 || len == 0) return out;
+
+  std::vector<char> buffer(len);
+  if (sysctl(mib, 6, buffer.data(), &len, nullptr, 0) != 0) return out;
+
+  // Each record states its own length in ifm_msglen (including any padding), so walk by that:
+  // address records are interleaved with the interface ones and must be skipped whole.
+  const char * end = buffer.data() + len;
+  for (const char * ptr = buffer.data(); ptr + sizeof(if_msghdr2) <= end;) {
+    auto * msg = reinterpret_cast<const if_msghdr2 *>(ptr);
+    if (msg->ifm_msglen == 0) break; // malformed: stop rather than spin
+    if (msg->ifm_type == RTM_IFINFO2) {
+      const if_data64 * ifd = &msg->ifm_data;
+      unsigned long long rx = static_cast<unsigned long long>(ifd->ifi_ibytes);
+      unsigned long long tx = static_cast<unsigned long long>(ifd->ifi_obytes);
+      // if_msghdr2 carries the interface index; the Linux branch reports names (`en0`, `eth0`), so
+      // resolve it rather than reporting a bare number the two platforms would not share.
+      char ifname[IFNAMSIZ] = {0};
+      json               iface;
+      iface["name"] = if_indextoname(static_cast<unsigned int>(msg->ifm_index), ifname) != nullptr
+                          ? std::string(ifname)
+                          : std::to_string(msg->ifm_index);
+      iface["rx"]   = rx;
+      iface["tx"]   = tx;
+      out["interfaces"].push_back(iface);
+      out["total_rx"] =
+          static_cast<unsigned long long>(out["total_rx"].is_null() ? 0ULL : out["total_rx"].get<unsigned long long>()) +
+          rx;
+      out["total_tx"] =
+          static_cast<unsigned long long>(out["total_tx"].is_null() ? 0ULL : out["total_tx"].get<unsigned long long>()) +
+          tx;
+    }
+    ptr += msg->ifm_msglen;
   }
-  freeifaddrs(ifap);
 #else
   // Unsupported platform: return empty totals
 #endif
