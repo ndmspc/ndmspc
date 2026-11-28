@@ -725,6 +725,7 @@ class NUtils : TObject {
    *
    * @param cgroupRoot Where the cgroup hierarchy is mounted.
    * @param memInfoPath Where to read the node's memory total from when nothing limits the process.
+   *        Ignored on macOS, which has no /proc: hw.memsize is read instead.
    * @return The ceiling in kB, or 0 when nothing says.
    */
   static long AvailableMemoryKb(const std::string & cgroupRoot = "/sys/fs/cgroup",
@@ -738,7 +739,9 @@ class NUtils : TObject {
 
   /**
    * @brief Get system-wide network interface totals (RX/TX bytes) in a cross-platform way.
-   *        On Linux reads /proc/net/dev; on macOS uses getifaddrs() and struct if_data.
+   *        On Linux reads /proc/net/dev; on macOS uses the 64-bit counters from
+   *        sysctl(NET_RT_IFLIST2) (`struct if_data64`), because the getifaddrs() if_data
+   *        counters are 32-bit and wrap at 4 GiB.
    * @return json object containing per-interface and aggregated rx/tx bytes
    */
   static json GetNetDevStats();
