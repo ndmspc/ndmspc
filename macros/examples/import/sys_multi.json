@@ -1,0 +1,43 @@
+{
+  "inFile": "PAR_ngnt_multi.root",
+  "outFile": "PAR_ngnt_sys.root",
+  "histoBins": 100,
+  "parameter": {
+    "Yield": {
+      "bins": 200
+    },
+    "Yield_Raw": {
+      "bins": 200
+    },
+    "Mean": {},
+    "Sigma": {
+      "bins": 150
+    },
+    "Chi2_NDF": {},
+    "SBRatio": {},
+    "Significance": {},
+    "Purity": {},
+    "Yield_Closure": {}
+  },
+  "ref": {
+    "dca": { "bin": 3 },
+    "ncls": { "bin": 1 },
+    "vtzx": { "bin": 1 },
+    "pid": { "bin": 1 },
+    "bg": { "bin": 1 },
+    "bgNorm": { "bin": 2 },
+    "fitFun": { "bin": 1 },
+    "fitRange": { "bin": 3 }
+  },
+  "sys": {
+    "dca": ["dca"],
+    "ncls": ["ncls"],
+    "vtzx": ["vtzx"],
+    "pid": ["pid"],
+    "bg": ["bg"],
+    "bgNorm": ["bgNorm"],
+    "fitFun": ["fitFun"],
+    "fitRange": ["fitRange"],
+    "det": ["dca","ncls","vtzx"]
+  }
+}

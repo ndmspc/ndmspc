@@ -365,6 +365,17 @@ class NGnTree : public TObject {
   NParameters * GetParameters() const { return fParameters; }
 
   /**
+   * @brief Returns the min/max every parameter covered while the tree was filled.
+   *
+   * Recorded beside the tree as it is written, so a reader can size a histogram from what the data
+   * actually holds instead of a bound supplied by hand. Null when the tree has no storage yet, and
+   * empty (see NParameterRanges::GetNParameters) for a file written before ranges were recorded.
+   *
+   * @return Pointer to NParameterRanges, or nullptr when the storage tree is missing.
+   */
+  NParameterRanges * GetParameterRanges() const;
+
+  /**
    * @brief Initializes the parameters for the tree using the provided parameter names.
    *
    * This function sets up the internal parameter structure based on the given list of parameter names.
