@@ -176,6 +176,19 @@ static long NdmspcRoomNow()
           .count());
 }
 
+/// @brief The current time in epoch milliseconds, for the TTLs that are compared rather than shown.
+///
+/// Whole seconds truncate: a wait stamped at x.99 and read at x+1.01 is 20ms old but computes as
+/// `1 - 0 = 1`, so a room with a 1s pending TTL is expired the instant it starts waiting. The same
+/// truncation is why WaitReady measures its own deadline in milliseconds (see there). Epoch seconds
+/// stay what a room's times are *reported* in; this is only for deciding whether a TTL has passed.
+static long NdmspcRoomNowMs()
+{
+  return static_cast<long>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+          .count());
+}
+
 /// @brief A duration in seconds as the shortest phrase that reads naturally ("45s", "30m", "2h", "1d").
 static std::string NdmspcRoomDuration(long seconds)
 {
@@ -1834,7 +1847,7 @@ void NRoomRouter::Adopt()
             // A restart cannot know when this wait began, so its clock starts now. Without it an
             // adopted room would wait for ever, which is exactly what NDMSPC_ROOM_PENDING_TTL exists
             // to bound (the Service carries no record of the wait).
-            state.pendingAt = NdmspcRoomNow();
+            state.pendingAt = NdmspcRoomNowMs();
           }
         }
         // This room is off the image the skeleton names, and the deployment asks for convergence
@@ -2008,13 +2021,18 @@ void NRoomRouter::Sweep()
   // "about to come up": it is reported failed, with the wait and the reason. Its Service is kept, so
   // opening the room again retries the same room rather than creating a second one - and the idle TTL
   // below removes it once it has also gone unused.
+  //
+  // The wait is measured in milliseconds: comparing whole seconds reported a room stamped at x.99 as
+  // a full second old when it was read at x+1.01, so a 1s TTL expired it the instant it began to
+  // wait - which is a boundary a fast machine never crosses and a loaded one does.
   if (cfg.pendingTtlSec > 0) {
-    std::vector<NRoomState> expired;
+    const long                  nowMs = NdmspcRoomNowMs();
+    std::vector<NRoomState>     expired;
     {
       std::lock_guard<std::mutex> lock(fMutex);
       for (const auto & entry : fRooms) {
         if (entry.second.phase == "pending" && entry.second.pendingAt > 0 &&
-            now - entry.second.pendingAt >= cfg.pendingTtlSec) {
+            nowMs - entry.second.pendingAt >= cfg.pendingTtlSec * 1000) {
           expired.push_back(entry.second);
         }
       }
@@ -2024,7 +2042,7 @@ void NRoomRouter::Sweep()
                                   NdmspcRoomDuration(cfg.pendingTtlSec) +
                                   " - open the room again when capacity frees";
       NLogInfo("[room] %s waited for resources for %lds; reporting it failed (its Service is kept)",
-               room.name.c_str(), now - room.pendingAt);
+               room.name.c_str(), (nowMs - room.pendingAt) / 1000);
       EnsureFinish(room.name, "", "", message, kNoCapacity);
     }
   }
@@ -2269,7 +2287,9 @@ void NRoomRouter::EnsurePending(const std::string & name, const std::string & er
     it->second.preparing  = false;
     it->second.finishedAt = NdmspcRoomNow();
     // When the wait began: what NDMSPC_ROOM_PENDING_TTL counts from, and what a view shows as its age.
-    it->second.pendingAt  = it->second.finishedAt;
+    // Recorded in milliseconds so the TTL comparison cannot round a 20ms-old wait up to a second (the
+    // reported `pendingSince` is converted back to seconds below).
+    it->second.pendingAt  = NdmspcRoomNowMs();
     it->second.phase      = "pending";
     it->second.error      = error;
     it->second.code       = code;
@@ -4242,8 +4262,9 @@ void NRoomRouter::HandleStatus(const std::string & method, json & in, json & out
             it->second.code         = kNoCapacity;
           }
         }
-        // How long it has been waiting, so a client can show the age against pendingTtl.
-        if (it->second.pendingAt > 0) out["payload"]["pendingSince"] = it->second.pendingAt;
+        // How long it has been waiting, so a client can show the age against pendingTtl. Epoch
+        // seconds on the wire, which is what a view subtracts from the clock it holds.
+        if (it->second.pendingAt > 0) out["payload"]["pendingSince"] = it->second.pendingAt / 1000;
         state = "pending";
       }
     }
@@ -4502,8 +4523,9 @@ void NRoomRouter::HandleList(const std::string & method, json & in, json & out)
         room["phase"] = entry.second.phase;
         if (!entry.second.error.empty()) room["error"] = entry.second.error;
         if (!entry.second.code.empty()) room["code"] = entry.second.code;
-        // How long it has been waiting, so a view can show the age against pendingTtl.
-        if (entry.second.pendingAt > 0) room["pendingSince"] = entry.second.pendingAt;
+        // How long it has been waiting, so a view can show the age against pendingTtl (epoch seconds,
+        // as stored in milliseconds for the TTL comparison).
+        if (entry.second.pendingAt > 0) room["pendingSince"] = entry.second.pendingAt / 1000;
         room["state"] = "pending";
       }
       else if (brief && entry.second.phase == "ready") {
