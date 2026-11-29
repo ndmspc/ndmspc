@@ -111,7 +111,7 @@ struct NRoomState {
   std::string code;             ///< Stable reason behind `error`: no_capacity, "" (see below)
   long        startedAt{0};     ///< Epoch seconds the creation started (clients show elapsed)
   long        finishedAt{0};    ///< Epoch seconds it ended (0 while it runs)
-  long        pendingAt{0};     ///< Epoch seconds it started waiting for cluster resources (0 when it is not)
+  long        pendingAt{0};     ///< Epoch **ms** it started waiting for cluster resources (0 when it is not)
   std::string session;          ///< "restored" | "live" | "" - what the session replay did
   int         generation{0};    ///< Bumped by every request, so a superseded worker stops
   bool        cancel{false};    ///< Set by ndmspc/room/close, so a worker stops at its next step
