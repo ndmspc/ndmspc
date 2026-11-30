@@ -226,13 +226,30 @@ using NMcpToolMap = std::map<std::string, NMcpToolInfo>;
 extern NMcpToolMap * gNdmspcMcpTools;
 
 /**
- * @brief Called before an MCP `tools/list` is built, to load any tool macro the server deferred.
+ * @brief Called before an MCP `tools/list` is built, to make the tools it lists describable.
  *
- * A server that keeps an optional tool out of startup installs this so the tool's metadata and
- * handlers are present by the time a client asks what it can call. Null when nothing is deferred.
- * @return True when the deferred tools are ready (or there were none).
+ * A server that keeps its tool macros out of startup installs this so the list is complete by the
+ * time a client asks what it can call. It is not "load everything": a deployment installs the
+ * `ndmspc-server` loader, which loads only the deferred macros that declare no tool group - the
+ * ones the list cannot otherwise describe. A tool that names its actions is published from its
+ * entry-action placeholder (or from the catalog) and its macro loads when it is selected
+ * (`ndmspc/warmup`) or called (the action resolver). Null when nothing is deferred.
+ * @return True when the deferred macros the list needs are ready (or there were none).
  */
 extern bool (*gNdmspcToolLoader)();
+
+/**
+ * @brief Called when the room is told to look at a group, to load that group's tool macros.
+ *
+ * The tool picker is the moment a client says which tool it is about to use, so the server loads that
+ * group's macros there rather than when the first action is called - the load lands while the user is
+ * still filling a form, and the first Run pays nothing. It is a hook rather than a call into the CLI
+ * because only the server knows which macros were deferred.
+ *
+ * @param group The group that was selected (`ngnt`, `browser`, ...).
+ * @return True when the group's macros are loaded (or there were none to load).
+ */
+extern bool (*gNdmspcGroupLoader)(const std::string & group);
 
 /// @brief Why a tool key does not follow the naming rule, phrased for a log line (`""` when it does).
 ///
@@ -612,6 +629,20 @@ class NHttpServer : public THttpServer {
   void SetActionResolver(Ndmspc::NActionResolver resolver);
 
   /**
+   * @brief Ask the installed resolver to make an action available, and report whether it did.
+   *
+   * The dispatch path calls this before classifying an action, so a deferred tool macro is loaded
+   * before its metadata is read. A caller may also ask for one action on purpose - the
+   * `ndmspc/warmup` action does, so a client can load the tool it just selected without running it.
+   *
+   * A cheap no-op once nothing is left to defer, and a no-op when no resolver is installed.
+   *
+   * @param action The full action path (`ndmspc/ngnt/map`, ...).
+   * @return True when a handler for the action is registered afterwards.
+   */
+  bool ResolveAction(const std::string & action);
+
+  /**
    * @brief Exempt an action from the OIDC gate for every caller.
    *
    * A deployment that serves a public page needs a few actions readable before sign-in (the
@@ -719,6 +750,18 @@ class NHttpServer : public THttpServer {
   void                                          SetGroup(const std::string & group) { fGroup = group; }
   /// @brief Get the group prefix used for workspace routes.
   const std::string &                           GetGroup() const { return fGroup; }
+
+  /**
+   * @brief The group the room is on, deriving the starting one when nobody has picked yet.
+   *
+   * A client that connects over the websocket never asks for the `/api` bootstrap, so `fGroup` can
+   * still be empty when it lists the tools. The starting group is then the first handler key that has
+   * one - the same rule the bootstrap applies (see `NInstanceTree::GroupOf`) - so a caller that needs
+   * "the tool in front of the user" gets an answer whether or not a picker has been used.
+   *
+   * @return The room's group, or "" when no handler declares one.
+   */
+  std::string CurrentGroup();
 
   /**
    * @brief The pads each tool group has drawn, kept so they can be shown again.

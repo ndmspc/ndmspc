@@ -16,6 +16,12 @@ lib/
 bin/
 share/
 
+# The precompiled tool libraries are runtime state built from whatever tree last ran a build. The
+# image compiles its own (`precompile-macros.sh --build-libs`, after the RPMs install the macros), so
+# a copy from a developer's checkout would be stale - and its manifest would disagree with the macros
+# the image actually ships.
+**/.precompiled/
+
 # Ignore all .tmp files recursively
 **/*.tmp
 

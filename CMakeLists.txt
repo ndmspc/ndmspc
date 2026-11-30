@@ -65,12 +65,51 @@ configure_file(
   "${CMAKE_BINARY_DIR}/etc/profile.d/${CMAKE_PROJECT_NAME}.sh"
 )
 
+# Tool macros, built as plain shared libraries at build time so `NUtils::ExecMacro` can load them
+# without ROOT re-parsing their source (an ACLiC library costs seconds per load; a plain one,
+# milliseconds - measured). Built through CMake rather than a script's compiler command line so the
+# platform's shared-library flags, its `.so`/`.dylib` suffix and the RPATH that finds
+# libNdmspcCore/libNdmspcHttp at run time are CMake's to get right, on Linux and macOS alike.
+#
+# They are written into the source tree's tools/.precompiled/<root>/ beside the ACLiC cache, which is
+# where the server looks; `.precompiled` is gitignored runtime state and is not installed (the image
+# builds it, see ci/Dockerfile.base).
+if(WITH_HTTP AND TARGET NdmspcHttp)
+  file(GLOB NDMSPC_TOOL_MACROS CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/tools/*.C")
+  # The ROOT version is a number only ROOT knows; ask it once, here, rather than in a script.
+  execute_process(
+    COMMAND root-config --version
+    OUTPUT_VARIABLE NDMSPC_ROOT_VERSION
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+  # root-config reports `6.40/04` for a patch release; the directory uses `gROOT->GetVersionInt()`'s
+  # integer form (64004), which is what `NUtils` and the precompile script use.
+  string(REGEX REPLACE "^([0-9]+)\\.([0-9]+)/([0-9]+)$" "\\1\\2\\3" NDMSPC_ROOT_VERSION_INT "${NDMSPC_ROOT_VERSION}")
+  if(NOT NDMSPC_ROOT_VERSION_INT MATCHES "^[0-9]+$")
+    string(REGEX REPLACE "^([0-9]+)\\.([0-9]+)\\.([0-9]+).*$" "\\1\\2\\3" NDMSPC_ROOT_VERSION_INT "${NDMSPC_ROOT_VERSION}")
+  endif()
+  set(NDMSPC_TOOL_LIB_DIR "${CMAKE_SOURCE_DIR}/tools/.precompiled/${NDMSPC_ROOT_VERSION_INT}")
+  file(MAKE_DIRECTORY "${NDMSPC_TOOL_LIB_DIR}")
+  foreach(_tool ${NDMSPC_TOOL_MACROS})
+    get_filename_component(_stem "${_tool}" NAME_WE)
+    NdmspcToolLibrary(ndmspc_tool_${_stem} "${_tool}" "${NDMSPC_TOOL_LIB_DIR}" "NdmspcCore;NdmspcHttp")
+  endforeach()
+  add_custom_target(ndmspc-tool-libraries ALL)
+  foreach(_tool ${NDMSPC_TOOL_MACROS})
+    get_filename_component(_stem "${_tool}" NAME_WE)
+    add_dependencies(ndmspc-tool-libraries ndmspc_tool_${_stem})
+  endforeach()
+endif()
+
 # Runs all tutorial macros in the current directory; shipped so a fresh installation
 # can reproduce the set of files the tutorials produce (see ci/Dockerfile.base).
 INSTALL(PROGRAMS scripts/ndmspc-tutorials.sh DESTINATION bin RENAME ndmspc-tutorials)
 
 # Builds the ACLiC libraries the server loads for the installed tool macros; the container image
-# runs it once, and a non-container installation can run it after an upgrade.
+# runs it once, and a non-container installation can run it after an upgrade. `lib-portable.sh` is
+# sourced by it (and by the other scripts here) for the cross-platform helpers — without it
+# `ndmspc_stat_size_mtime` is undefined, which silently wrote `"size": ,` into the manifest and made
+# every macro fall back to being interpreted.
+INSTALL(PROGRAMS scripts/lib-portable.sh DESTINATION share/${PROJECT_NAME}/scripts)
 INSTALL(PROGRAMS scripts/precompile-macros.sh DESTINATION share/${PROJECT_NAME}/scripts)
 
 # `ndmspc-cli record`: the browser recorder it execs (node + agent-browser are the user's tools,

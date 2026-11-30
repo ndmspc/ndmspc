@@ -14,6 +14,8 @@
 #include <iostream>
 #include <mutex>
 #include <unordered_map>
+#include <dlfcn.h>
+
 #include <chrono>
 #include <TSystem.h>
 #include <TROOT.h>
@@ -1223,12 +1225,273 @@ bool IsRemoteMacro(const std::string & filename)
   return filename.rfind("http://", 0) == 0 || filename.rfind("https://", 0) == 0 || filename.rfind("root://", 0) == 0;
 }
 
+/**
+ * @brief Whether a load may compile a macro into a library, and whether that is worth trying here.
+ *
+ * On by default, so a plain `ndmspc-server` turns the macros it is given into libraries and loads
+ * those. `NDMSPC_MACRO_BUILD=0` (`false`, `no`, `off`) turns it off. A deployment with no compiler (the
+ * runtime image) is detected once, said once, and then never retried - a start must not fail, and must
+ * not print the same warning per macro.
+ */
+bool BuildMacroLibrariesEnabled()
+{
+  static std::once_flag checked;
+  static bool           enabled = false;
+  std::call_once(checked, []() {
+    const char * flag = gSystem->Getenv("NDMSPC_MACRO_BUILD");
+    if (flag != nullptr) {
+      std::string value(flag);
+      std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return std::tolower(c); });
+      if (value == "0" || value == "false" || value == "no" || value == "off") {
+        NLogInfo("Macro building is off (NDMSPC_MACRO_BUILD=%s)", flag);
+        return;
+      }
+    }
+    const char * pathEnv = gSystem->Getenv("PATH");
+    TString      searchPath(pathEnv != nullptr ? pathEnv : "/usr/bin:/bin");
+    for (const char * tool : {"cmake", "g++", "c++"}) {
+      TString name(tool);
+      if (gSystem->FindFile(searchPath, name) != nullptr) {
+        enabled = true;
+        return;
+      }
+    }
+    // No compiler: say it once, plainly, and let every macro be interpreted - not an error, since a
+    // runtime image is meant to ship its libraries rather than build them.
+    NLogInfo("No compiler found, so tool macros are not built at run time; shipped libraries are used, "
+             "and a macro without one is interpreted");
+  });
+  return enabled;
+}
+
 } // namespace
 
-std::string NUtils::PrecompiledMacro(const std::string & filename, std::string & entry, std::string * sourceRoot)
+namespace {
+
+/**
+ * Which library flavour a load prefers.
+ *
+ * A plain library (compiled with the compiler directly) has no ACLiC dictionary, so ROOT does not
+ * re-parse the macro's source when it loads one - milliseconds instead of seconds. ACLiC is kept as
+ * the older, always-working path and as the fallback for a macro the plain build could not handle.
+ * `NDMSPC_MACRO_LIBRARY=aclic` (or `plain`) pins one; by default a plain library is used when the
+ * manifest names one, and an ACLiC library otherwise.
+ */
+std::string PreferredLibraryKind()
+{
+  const char * env = gSystem->Getenv("NDMSPC_MACRO_LIBRARY");
+  if (env == nullptr || *env == '\0') return "";
+  std::string value(env);
+  std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return std::tolower(c); });
+  if (value == "aclic" || value == "plain") return value;
+  return "";
+}
+
+/**
+ * @brief A macro path's stem: `<dir>/<stem>.C` → `<stem>`.
+ *
+ * The plain library is named after it (`<stem>.so`) and its entry point is the stem, which is the
+ * convention `precompile-macros.sh` builds to: a macro is runnable only when it defines a
+ * no-argument function of its own name.
+ */
+std::string MacroStemOf(const std::string & path)
+{
+  std::string base = gSystem->BaseName(path.c_str());
+  const auto  dot  = base.find_last_of('.');
+  if (dot != std::string::npos) base.erase(dot);
+  return base;
+}
+
+/**
+ * @brief The plain library a macro is built into: `NdmspcToolBrowser` for `toolBrowser.C`.
+ *
+ * The `Ndmspc` prefix marks the library as this project's beside the macros and ROOT's own libraries,
+ * and the macro's own name keeps its capital (`ToolBrowser`) so the two read as separate words. The
+ * suffix is the platform's (`.so`, `.dylib`).
+ */
+std::string PlainLibraryName(const std::string & path, const std::string & suffix)
+{
+  std::string stem = MacroStemOf(path);
+  if (!stem.empty()) stem[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(stem[0])));
+  return "Ndmspc" + stem + suffix;
+}
+
+/// @brief Whether a directory exists and is writable by this process.
+bool IsWritableDir(const std::string & dir)
+{
+  return gSystem->AccessPathName(dir.c_str(), kWritePermission) == kFALSE;
+}
+
+/// @brief Make `dir` (and its parents) and report whether it is writable afterwards.
+bool EnsureWritableDir(const std::string & dir)
+{
+  if (gSystem->AccessPathName(dir.c_str()) == kFALSE) return IsWritableDir(dir);
+  if (gSystem->mkdir(dir.c_str(), kTRUE) != 0) return false;
+  return IsWritableDir(dir);
+}
+
+/**
+ * @brief Where a macro's library cache lives.
+ *
+ * `NDMSPC_MACRO_PRECOMPILED_DIR` when set, else the per-user tool cache (`ToolCacheDir`) - generated
+ * files belong in the user directory, not in the data root, which may be read-only and holds what the
+ * installation ships. `NDMSPC_MACRO_PRECOMPILED_BESIDE=1` keeps the cache beside the macro instead,
+ * which is what a checkout that wants its libraries next to its sources asks for.
+ *
+ * @param macroDir The macro's own directory; only used for the beside-the-macro layout.
+ */
+std::string MacroCacheDir(const std::string & macroDir)
+{
+  if (const char * envCacheDir = gSystem->Getenv("NDMSPC_MACRO_PRECOMPILED_DIR");
+      envCacheDir != nullptr && *envCacheDir != '\0') {
+    return envCacheDir;
+  }
+  const char * beside = gSystem->Getenv("NDMSPC_MACRO_PRECOMPILED_BESIDE");
+  if (beside != nullptr && *beside != '\0' && std::string(beside) != "0") {
+    return macroDir + "/.precompiled/" + std::to_string(gROOT->GetVersionInt());
+  }
+  return NUtils::ToolCacheDir();
+}
+
+/**
+ * @brief Build one macro into a plain shared library, through CMake.
+ *
+ * A tool macro is an ordinary `.C` file, so nothing but a compiler can turn it into a library. The
+ * build is driven by a tiny generated CMake project rather than a compiler command line written here:
+ * `find_package(ROOT)` supplies ROOT's include and library directories, and `add_library(... SHARED)`
+ * supplies the platform's shared-library flags, its `.so`/`.dylib` suffix and the RPATH that lets the
+ * library find `libNdmspcCore` at run time. Those are the things a hand-written `g++ -shared` line
+ * gets wrong on anything but Linux.
+ *
+ * The project is written inside the cache directory (so it is thrown away with it) and the library
+ * lands beside it as `<stem>.so` / `<stem>.dylib`, which is what `PrecompiledMacro` looks for.
+ *
+ * @return The library path, or "" when it could not be built (no compiler, no CMake, a bad macro).
+ */
+std::string CompileMacroToLibrary(const std::string & macro, const std::string & cacheDir)
+{
+  if (gSystem->AccessPathName(macro.c_str()) != 0) return "";
+
+  const std::string stem  = MacroStemOf(macro);
+  const std::string build = cacheDir + "/.build-" + stem;
+
+  // The framework libraries a tool macro calls into, and the directory their headers live in. The
+  // install prefix is derived from `NDMSPC_ROOT` (`<prefix>/share/ndmspc`), so a checkout and an
+  // installed tree both work.
+  std::string frameworkLibs = "NdmspcCore NdmspcHttp";
+  std::string linkDirs;
+  std::string includeDirs;
+
+  // Where the framework's libraries and headers may be. A prefix install has them in `<prefix>/lib`
+  // and `<prefix>/include`; a build tree that was never installed has them per module
+  // (`<prefix>/build/core`, `<prefix>/build/http`) with the copied headers in `<prefix>/build/include`.
+  // Both are tried, so a developer running the server straight out of the build works as well as an
+  // installed one, and a runtime image as well.
+  const auto libraryDirs = [](const std::string & prefix) {
+    return std::vector<std::string>{prefix + "/lib",      prefix + "/lib64",      prefix + "/build/core",
+                                    prefix + "/build/http", prefix + "/build",     prefix + "/build/bin"};
+  };
+  const auto headerDirs = [](const std::string & prefix) {
+    return std::vector<std::string>{prefix + "/include", prefix + "/build/include"};
+  };
+  const auto addIfHas = [](std::string & out, const std::string & dir, const std::string & probe) {
+    if (gSystem->AccessPathName((dir + "/" + probe).c_str()) == 0) out += " \"" + dir + "\"";
+  };
+
+  const char * envRoot = gSystem->Getenv("NDMSPC_ROOT");
+  if (envRoot != nullptr && *envRoot != '\0') {
+    // `NDMSPC_ROOT` is `<prefix>/share/ndmspc`, so the prefix is two levels up: `<root>/../lib` is
+    // not the same string as `<prefix>/lib`, and the checks below are string-based.
+    const std::string root(envRoot);
+    std::string       prefix = root.substr(0, root.find_last_of('/'));
+    prefix                   = prefix.substr(0, prefix.find_last_of('/'));
+    if (!prefix.empty()) {
+      // Each module's library may be in a different directory (a build tree keeps `NdmspcCore` under
+      // `build/core` and `NdmspcHttp` under `build/http`), so add every directory that holds either -
+      // a single probe for `NdmspcCore` was what left the linker without `-lNdmspcHttp`.
+      for (const auto & dir : libraryDirs(prefix)) {
+        addIfHas(linkDirs, dir, "libNdmspcCore.so");
+        addIfHas(linkDirs, dir, "libNdmspcHttp.so");
+        addIfHas(linkDirs, dir, "libNdmspcCore.dylib");
+        addIfHas(linkDirs, dir, "libNdmspcHttp.dylib");
+      }
+      for (const auto & dir : headerDirs(prefix)) addIfHas(includeDirs, dir, "ndmspc");
+    }
+  }
+
+  // The derivation above assumes `NDMSPC_ROOT` is `<prefix>/share/ndmspc`, which an installed tree is
+  // but a relocated one (a test tree, a copied macro directory) is not. Where the framework libraries
+  // actually are is knowable without guessing: this process has them loaded, and a loaded library can
+  // name its own file. That answer is authoritative, so it is preferred when the prefix gave none.
+  if (linkDirs.empty()) {
+    // A symbol this process already resolved names the file it came from, and that file's directory is
+    // where its module's libraries are. `NUtils::NdmspcRoot` lives in `libNdmspcCore`, whose directory
+    // also holds `libNdmspcHttp` in an installed tree - so this is authoritative where the prefix
+    // derivation above could not answer.
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void *>(&NUtils::NdmspcRoot), &info) != 0 && info.dli_fname != nullptr) {
+      const std::string dir = gSystem->DirName(info.dli_fname);
+      if (!dir.empty()) linkDirs = " \"" + dir + "\"";
+    }
+  }
+
+  // Configure and build, into a **fresh** build directory each time.
+  //
+  // Reusing the directory does not work: CMake decides an object is up to date from the timestamps it
+  // recorded, and after a macro is edited it can report "Built target" without relinking - measured, the
+  // `.so` kept its old mtime, so the caller's freshness check then (correctly) called the library stale
+  // and the macro was interpreted anyway. A clean configure is a second or two and is always right.
+  gSystem->Exec((std::string("rm -rf '") + build + "'").c_str());
+  if (gSystem->mkdir(build.c_str(), kTRUE) != 0) return "";
+  {
+    std::ofstream project(cacheDir + "/.build-" + stem + "/CMakeLists.txt");
+    if (!project) return "";
+    project << "# Generated by ndmspc-server to compile one tool macro. Safe to delete.\n"
+            << "cmake_minimum_required(VERSION 3.16)\n"
+            << "project(ndmspc_tool_" << stem << " CXX)\n"
+            << "find_package(ROOT REQUIRED COMPONENTS Core RIO Hist Graf Gpad Tree Matrix MathCore RHTTP)\n"
+            << "add_library(" << stem << " SHARED \"" << macro << "\")\n"
+            << "target_link_directories(" << stem << " PRIVATE" << linkDirs << ")\n"
+            << "target_include_directories(" << stem << " PRIVATE" << includeDirs << ")\n"
+            << "target_link_libraries(" << stem << " PRIVATE " << frameworkLibs
+            << " ROOT::Core ROOT::RIO ROOT::Hist ROOT::Graf ROOT::Gpad ROOT::Tree ROOT::Matrix ROOT::MathCore"
+               " ROOT::RHTTP)\n"
+            << "set_target_properties(" << stem << " PROPERTIES PREFIX \"\" OUTPUT_NAME \""
+            << PlainLibraryName(macro, "") << "\"\n"
+            << "  LIBRARY_OUTPUT_DIRECTORY \"" << cacheDir << "\")\n";
+  }
+
+  // The library this build must replace - removed first, so the check below cannot find a stale one.
+  for (const char * suffix : {".so", ".dylib"}) {
+    gSystem->Unlink((cacheDir + "/" + PlainLibraryName(macro, suffix)).c_str());
+  }
+
+  const std::string log = cacheDir + "/" + stem + ".log";
+  const std::string cmd = std::string("cmake -S '") + build + "' -B '" + build + "/b' > '" + log +
+                          "' 2>&1 && cmake --build '" + build + "/b' >> '" + log + "' 2>&1";
+  if (gSystem->Exec(cmd.c_str()) != 0) {
+    NLogWarning("Cannot compile '%s' into a library (see %s); interpreting it", macro.c_str(), log.c_str());
+    return "";
+  }
+  for (const char * suffix : {".so", ".dylib"}) {
+    const std::string candidate = cacheDir + "/" + PlainLibraryName(macro, suffix);
+    if (gSystem->AccessPathName(candidate.c_str()) == 0) {
+      NLogInfo("Compiled '%s' into '%s'", macro.c_str(), candidate.c_str());
+      return candidate;
+    }
+  }
+  NLogWarning("CMake reported success but produced no library for '%s'; interpreting it", macro.c_str());
+  return "";
+}
+
+} // namespace
+
+std::string NUtils::PrecompiledMacro(const std::string & filename, std::string & entry, std::string * sourceRoot,
+                                     std::string * kind)
 {
   entry.clear();
   if (sourceRoot != nullptr) sourceRoot->clear();
+  if (kind != nullptr) kind->clear();
 
   TString expanded(filename.c_str());
   gSystem->ExpandPathName(expanded);
@@ -1241,52 +1504,272 @@ std::string NUtils::PrecompiledMacro(const std::string & filename, std::string &
   std::string macroDir = gSystem->DirName(path.c_str());
   if (macroDir.empty()) macroDir = ".";
 
-  std::string cacheDir;
-  const char * envCacheDir = gSystem->Getenv("NDMSPC_MACRO_PRECOMPILED_DIR");
-  if (envCacheDir != nullptr && *envCacheDir != '\0') {
-    cacheDir = envCacheDir;
-  }
-  else {
-    cacheDir = macroDir + "/.precompiled/" + std::to_string(gROOT->GetVersionInt());
+  const std::string cacheDir = MacroCacheDir(macroDir);
+
+  // Why a cache that exists was not used is worth a line of its own: without it a macro that is
+  // being interpreted looks like one that is being compiled, and there is nothing to check against.
+  // Only reached once a manifest was actually found, so the hot path stays a single open().
+  const std::string manifestPath = cacheDir + "/precompiled.json";
+  std::ifstream     in(manifestPath);
+  // A plain library is usable even when no manifest explains it: it needs no dictionary and no
+  // sourceRoot, only its own path and the entry, which is the macro's stem. This is what keeps a
+  // compiled tool fast when the manifest is absent or stale - the expensive ACLiC path is then never
+  // reached for a tool that has a plain library. Both suffixes are tried: `.so` on Linux and
+  // `.dylib` on macOS, so a cache written on either is found on either.
+  if (PreferredLibraryKind() != "aclic") {
+    for (const char * suffix : {".so", ".dylib"}) {
+      const std::string candidate = cacheDir + "/" + PlainLibraryName(path, suffix);
+      if (gSystem->AccessPathName(candidate.c_str()) != 0) continue;
+      FileStat_t libStat;
+      if (gSystem->GetPathInfo(candidate.c_str(), libStat) != 0 || libStat.fMtime < macroStat.fMtime) continue;
+      entry = MacroStemOf(path);
+      if (kind != nullptr) *kind = "plain";
+      NLogInfo("Using plain macro library '%s' for '%s' (the manifest did not name one)", candidate.c_str(),
+               path.c_str());
+      return candidate;
+    }
   }
 
-  std::ifstream in(cacheDir + "/precompiled.json");
-  if (!in) return "";
+  if (!in) {
+    NLogInfo("No precompiled cache for '%s' ('%s' does not exist); interpreting it", path.c_str(),
+             manifestPath.c_str());
+    return "";
+  }
 
   json manifest;
   try {
     in >> manifest;
   }
   catch (const std::exception &) {
+    NLogWarning("Precompiled manifest '%s' is not valid JSON; interpreting '%s'", manifestPath.c_str(), path.c_str());
     return "";
   }
-  if (!manifest.is_object()) return "";
-  if (manifest.value("version", 0) != 1) return "";
-  if (manifest.value("root", 0) != gROOT->GetVersionInt()) return "";
+  if (!manifest.is_object()) {
+    NLogWarning("Precompiled manifest '%s' is not an object; interpreting '%s'", manifestPath.c_str(), path.c_str());
+    return "";
+  }
+  // Version 2 added `kind` (plain vs aclic) and the plain library; version 1 never carried a kind, so
+  // its records are ACLiC ones and still load.
+  const int manifestVersion = manifest.value("version", 0);
+  if (manifestVersion != 1 && manifestVersion != 2) {
+    NLogWarning("Precompiled manifest '%s' has an unknown version (%d); interpreting '%s'", manifestPath.c_str(),
+                manifestVersion, path.c_str());
+    return "";
+  }
+  if (manifest.value("root", 0) != gROOT->GetVersionInt()) {
+    NLogInfo("Precompiled cache '%s' was built for ROOT %d, this is %d; interpreting '%s'", cacheDir.c_str(),
+             manifest.value("root", 0), gROOT->GetVersionInt(), path.c_str());
+    return "";
+  }
 
   const auto macros = manifest.find("macros");
   if (macros == manifest.end() || !macros->is_object()) return "";
 
   const std::string name = gSystem->BaseName(path.c_str());
-  const auto record = macros->find(name);
-  if (record == macros->end() || !record->is_object()) return "";
+  auto record = macros->find(name);
+  if (record == macros->end() || !record->is_object()) {
+    NLogInfo("Precompiled cache '%s' has no record for '%s'; interpreting it", cacheDir.c_str(), name.c_str());
+    return "";
+  }
+
+  // A pinned flavour may name the *other* library: a manifest records one entry per macro, and a build
+  // that produced both would record only the preferred one. So when the record is of a kind the caller
+  // did not ask for, look for the other one on disk before giving up - that is what makes
+  // NDMSPC_MACRO_LIBRARY=aclic usable against a cache that also holds plain libraries, rather than
+  // silently interpreting.
+  if (const std::string preferred0 = PreferredLibraryKind(); !preferred0.empty()) {
+    const std::string recordKind0 = record->value("kind", std::string("aclic"));
+    if (recordKind0 != preferred0) {
+      const std::string other = (preferred0 == "plain") ? cacheDir + "/" + PlainLibraryName(path, ".so")
+                                                        : cacheDir + "/" + MacroStemOf(path) + "_C.so";
+      if (gSystem->AccessPathName(other.c_str()) == 0) {
+        entry = MacroStemOf(path);
+        if (kind != nullptr) *kind = preferred0;
+        NLogInfo("Using the %s library '%s' for '%s' (NDMSPC_MACRO_LIBRARY)", preferred0.c_str(), other.c_str(),
+                 path.c_str());
+        return other;
+      }
+      NLogInfo("Precompiled library for '%s' is %s but NDMSPC_MACRO_LIBRARY=%s, and no %s library is there;"
+               " interpreting it",
+               name.c_str(), recordKind0.c_str(), preferred0.c_str(), preferred0.c_str());
+      return "";
+    }
+  }
 
   const std::string library = record->value("library", "");
   const std::string function = record->value("entry", "");
   if (library.empty() || function.empty()) return "";
-  if (record->value("size", static_cast<long long>(-1)) != static_cast<long long>(macroStat.fSize)) return "";
-  if (record->value("mtime", static_cast<long long>(-1)) != static_cast<long long>(macroStat.fMtime)) return "";
+  // A version-1 record predates `kind` and is always an ACLiC library. (The pinned-flavour check
+  // above already handled a mismatch, including looking for the other library on disk.)
+  const std::string recordKind = record->value("kind", std::string("aclic"));
+  if (record->value("size", static_cast<long long>(-1)) != static_cast<long long>(macroStat.fSize)) {
+    NLogInfo("Precompiled library for '%s' is stale (size %lld, was %lld); interpreting it", name.c_str(),
+             static_cast<long long>(macroStat.fSize), record->value("size", static_cast<long long>(-1)));
+    return "";
+  }
+  if (record->value("mtime", static_cast<long long>(-1)) != static_cast<long long>(macroStat.fMtime)) {
+    NLogInfo("Precompiled library for '%s' is stale (mtime %lld, was %lld); interpreting it", name.c_str(),
+             static_cast<long long>(macroStat.fMtime), record->value("mtime", static_cast<long long>(-1)));
+    return "";
+  }
 
   const std::string libraryPath = cacheDir + "/" + library;
-  if (gSystem->AccessPathName(libraryPath.c_str()) != 0) return "";
+  if (gSystem->AccessPathName(libraryPath.c_str()) != 0) {
+    NLogInfo("Precompiled library '%s' is missing; interpreting '%s'", libraryPath.c_str(), path.c_str());
+    return "";
+  }
 
   entry = function;
   if (sourceRoot != nullptr) *sourceRoot = manifest.value("sourceRoot", "");
+  if (kind != nullptr) *kind = recordKind;
   return libraryPath;
 }
 
+namespace {
+
+/// Whether the last ExecMacro ran from a precompiled library (see NUtils::LastMacroLoadWasPrecompiled).
+bool gLastMacroWasPrecompiled = false;
+
+/// Which path the last ExecMacro took (see NUtils::LastMacroLoadPath).
+std::string gLastMacroLoadPath = "none";
+
+/// Milliseconds since `start`, for the load lines.
+double MacroElapsedMs(const std::chrono::steady_clock::time_point & start)
+{
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+} // namespace
+
+bool NUtils::LastMacroLoadWasPrecompiled()
+{
+  return gLastMacroWasPrecompiled;
+}
+
+std::string NUtils::LastMacroLoadPath()
+{
+  return gLastMacroLoadPath;
+}
+
+namespace {
+
+/**
+ * Record a macro's freshly built library in the cache's manifest.
+ *
+ * `PrecompiledMacro` accepts a library only while the manifest's record matches the macro's size and
+ * mtime - that is what makes an edited macro invalidate its library. A library built at run time is
+ * therefore invisible until it is recorded: the file is there, but the manifest still describes the
+ * previous source and `PrecompiledMacro` rejects it, so the macro is interpreted even though a current
+ * library sits beside it. Writing the record here is what makes "change the macro, restart, it is
+ * recompiled and used" actually hold.
+ *
+ * Merges into the existing manifest rather than replacing it: other macros' records stay valid.
+ */
+void RecordBuiltLibrary(const std::string & macro, const std::string & cacheDir)
+{
+  const std::string manifestPath = cacheDir + "/precompiled.json";
+
+  json manifest = json::object();
+  {
+    std::ifstream in(manifestPath);
+    if (in) {
+      try {
+        in >> manifest;
+      }
+      catch (const std::exception &) {
+        manifest = json::object(); // a broken manifest is replaced, which is better than keeping it
+      }
+    }
+  }
+  if (!manifest.is_object()) manifest = json::object();
+
+  FileStat_t macroStat;
+  if (gSystem->GetPathInfo(macro.c_str(), macroStat) != 0) return;
+
+  // The library for this platform, under the name the loader looks for.
+  std::string library;
+  for (const char * suffix : {".so", ".dylib"}) {
+    const std::string candidate = cacheDir + "/" + PlainLibraryName(macro, suffix);
+    if (gSystem->AccessPathName(candidate.c_str()) == 0) {
+      library = gSystem->BaseName(candidate.c_str());
+      break;
+    }
+  }
+  if (library.empty()) return;
+
+  manifest["version"]    = 2;
+  manifest["root"]       = gROOT->GetVersionInt();
+  manifest["sourceRoot"] = gSystem->DirName(macro.c_str());
+  manifest["createdAt"]  = static_cast<long long>(std::time(nullptr));
+  if (!manifest.contains("macros") || !manifest["macros"].is_object()) manifest["macros"] = json::object();
+
+  manifest["macros"][gSystem->BaseName(macro.c_str())] = {
+      {"library", library},
+      {"entry", MacroStemOf(macro)},
+      {"kind", "plain"},
+      {"size", static_cast<long long>(macroStat.fSize)},
+      {"mtime", static_cast<long long>(macroStat.fMtime)},
+  };
+
+  // Written through a temporary and renamed, so a reader never sees a half-written manifest.
+  const std::string tmp = manifestPath + ".tmp";
+  {
+    std::ofstream out(tmp);
+    if (!out) return;
+    out << manifest.dump(2) << "\n";
+  }
+  gSystem->Rename(tmp.c_str(), manifestPath.c_str());
+}
+
+} // namespace
+
+std::string NUtils::BuildMacroLibrary(const std::string & filename, bool force)
+{
+  TString expanded(filename.c_str());
+  gSystem->ExpandPathName(expanded);
+  const std::string path = expanded.Data();
+
+  // A remote macro has no directory to build beside and no writable place to keep a library.
+  if (IsRemoteMacro(path)) return "";
+  if (gSystem->AccessPathName(path.c_str()) != 0) return "";
+
+  std::string macroDir = gSystem->DirName(path.c_str());
+  if (macroDir.empty()) macroDir = ".";
+
+  const std::string cacheDir = MacroCacheDir(macroDir);
+  if (!EnsureWritableDir(cacheDir)) {
+    NLogInfo("No writable cache for '%s'; it will be interpreted", path.c_str());
+    return "";
+  }
+
+  // A current library is left alone: the build is only worth anything when it is out of date.
+  if (!force) {
+    for (const char * suffix : {".so", ".dylib"}) {
+      const std::string existing = cacheDir + "/" + PlainLibraryName(path, suffix);
+      if (gSystem->AccessPathName(existing.c_str()) != 0) continue;
+      FileStat_t libStat;
+      FileStat_t macroStat;
+      if (gSystem->GetPathInfo(existing.c_str(), libStat) == 0 &&
+          gSystem->GetPathInfo(path.c_str(), macroStat) == 0 && libStat.fMtime >= macroStat.fMtime) {
+        return existing;
+      }
+    }
+  }
+
+  // Built (or already current) - either way the manifest must describe it, or `PrecompiledMacro`
+  // rejects a library that is sitting right there and the macro is interpreted instead.
+  const std::string library = CompileMacroToLibrary(path, cacheDir);
+  if (!library.empty()) RecordBuiltLibrary(path, cacheDir);
+  return library;
+}
+
+
 bool NUtils::ExecMacro(const std::string & filename)
 {
+  const auto start = std::chrono::steady_clock::now();
+  gLastMacroWasPrecompiled = false;
+  gLastMacroLoadPath       = "none";
+
   TString expanded(filename.c_str());
   gSystem->ExpandPathName(expanded);
   const std::string path = expanded.Data();
@@ -1299,10 +1782,38 @@ bool NUtils::ExecMacro(const std::string & filename)
   }
 
   if (usePrecompiled) {
+    // Build the library first when there is none that is current: a server with a compiler turns the
+    // macro it is about to run into a plain library, so running it costs milliseconds - and the next
+    // run of it costs nothing. Off with NDMSPC_MACRO_BUILD=0; with no compiler (the runtime image) the
+    // build reports that once and the macro is interpreted, which is the old behaviour.
+    if (BuildMacroLibrariesEnabled()) BuildMacroLibrary(path);
+
     std::string entry;
     std::string sourceRoot;
-    const std::string library = PrecompiledMacro(path, entry, &sourceRoot);
-    if (!library.empty()) {
+    std::string kind;
+    const std::string library = PrecompiledMacro(path, entry, &sourceRoot, &kind);
+    if (!library.empty() && kind == "plain") {
+      // A plain library: compiled with the compiler directly, so it has no ACLiC dictionary and ROOT
+      // does not re-parse the macro's source to load it. Milliseconds instead of seconds. The entry
+      // still has to be declared - it is exported, but cling only knows the name once told.
+      const int loaded = gSystem->Load(library.c_str());
+      if (loaded < 0) {
+        NLogWarning("Cannot load plain macro library '%s' for '%s'; falling back ...", library.c_str(), path.c_str());
+      }
+      else {
+        gInterpreter->Declare(("void " + entry + "();").c_str());
+        const long rc = gInterpreter->ProcessLine((entry + "();").c_str());
+        if (rc >= 0) {
+          gLastMacroWasPrecompiled = true;
+          gLastMacroLoadPath       = "plain";
+          NLogInfo("Loaded plain macro '%s' from '%s' in %.0f ms", entry.c_str(), library.c_str(),
+                   MacroElapsedMs(start));
+          return true;
+        }
+        NLogWarning("Plain macro '%s' from '%s' did not run; falling back ...", entry.c_str(), library.c_str());
+      }
+    }
+    else if (!library.empty()) {
       // The ACLiC dictionary refers to the macro by its path relative to the directory it was
       // compiled in. That directory is in the image (the installed macro tree), so load from there;
       // otherwise the dictionary cannot find the source it describes.
@@ -1326,8 +1837,10 @@ bool NUtils::ExecMacro(const std::string & filename)
           rc = gInterpreter->ProcessLine(call.c_str());
         }
         if (rc >= 0) {
-          NLogInfo("Loaded precompiled macro '%s' from '%s' (ROOT %s)", entry.c_str(), library.c_str(),
-                   gROOT->GetVersion());
+          gLastMacroWasPrecompiled = true;
+          gLastMacroLoadPath       = "aclic";
+          NLogInfo("Loaded precompiled macro '%s' from '%s' (ROOT %s) in %.0f ms", entry.c_str(), library.c_str(),
+                   gROOT->GetVersion(), MacroElapsedMs(start));
           return true;
         }
         NLogWarning("Precompiled macro '%s' from '%s' did not run; interpreting it ...", entry.c_str(),
@@ -1336,10 +1849,12 @@ bool NUtils::ExecMacro(const std::string & filename)
     }
   }
 
-  NLogInfo("Executing macro '%s' (interpreted)", path.c_str());
+  NLogInfo("Executing macro '%s' (interpreted) ...", path.c_str());
   std::unique_ptr<TMacro> m(OpenMacro(path));
   if (!m) return false;
   m->Exec();
+  gLastMacroLoadPath = "interpreted";
+  NLogInfo("Executed macro '%s' (interpreted) in %.0f ms", path.c_str(), MacroElapsedMs(start));
   return true;
 }
 
@@ -1431,6 +1946,35 @@ std::string NUtils::NdmspcRoot()
   }
 
   return "/usr/share/ndmspc";
+}
+
+std::string NUtils::NdmspcUserDir()
+{
+  ///
+  /// Per-user directory for generated files: $NDMSPC_USER_DIR -> $XDG_DATA_HOME/ndmspc ->
+  /// $HOME/.local/share/ndmspc -> /tmp/ndmspc-<uid>. The last one is for an environment with no HOME
+  /// (a minimal container) where something writable is still needed: a server that cannot write its
+  /// cache would fall back to interpreting every macro.
+  ///
+
+  if (const char * dir = gSystem->Getenv("NDMSPC_USER_DIR"); dir != nullptr && *dir != '\0') return dir;
+  if (const char * xdg = gSystem->Getenv("XDG_DATA_HOME"); xdg != nullptr && *xdg != '\0') {
+    return std::string(xdg) + "/ndmspc";
+  }
+  if (const char * home = gSystem->Getenv("HOME"); home != nullptr && *home != '\0') {
+    return std::string(home) + "/.local/share/ndmspc";
+  }
+  return "/tmp/ndmspc-" + std::to_string(static_cast<long>(gSystem->GetUid()));
+}
+
+std::string NUtils::ToolCacheDir()
+{
+  ///
+  /// Compiled tool libraries and the tool catalog, per ROOT: a library is only valid for the ROOT it
+  /// was built against, so the version is part of the path and an upgrade starts a fresh one.
+  ///
+
+  return NdmspcUserDir() + "/tools/" + std::to_string(gROOT->GetVersionInt());
 }
 
 std::string NUtils::InjectRawJson(json & j, const RawJsonInjections & injections)

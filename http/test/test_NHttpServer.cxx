@@ -135,6 +135,13 @@ TEST(NBaseActionsTest, RegistersTheServersOwnActionsAndNotTheDebugHelper)
   EXPECT_NE(handlers.find("ndmspc/macro"), handlers.end());
   // The room's recent log lines: what the room view's Logs dialog shows beside the websocket traffic.
   EXPECT_NE(handlers.find("ndmspc/logs"), handlers.end());
+  // Loading the macro behind one tool, so a tool's first call does not pay for it: what a client
+  // calls when its user selects a tool.
+  EXPECT_NE(handlers.find("ndmspc/warmup"), handlers.end());
+  EXPECT_NE(tools.find("ndmspc/warmup"), tools.end());
+  // It is a control tool the client finds by role, and not a step anybody is offered.
+  EXPECT_EQ(tools["ndmspc/warmup"].control, "warmup");
+  EXPECT_FALSE(tools["ndmspc/warmup"].explorer);
   EXPECT_NE(tools.find("ndmspc/logs"), tools.end());
   EXPECT_NE(tools.find("ndmspc/health"), tools.end());
   EXPECT_NE(tools.find("ndmspc/state"), tools.end());
@@ -151,7 +158,7 @@ TEST(NBaseActionsTest, RegistersTheServersOwnActionsAndNotTheDebugHelper)
 
   // Registering twice is what a deployment that also loads the deprecated toolBase.C shim does.
   EXPECT_TRUE(Ndmspc::RegisterBaseActions());
-  EXPECT_EQ(handlers.size(), 9u);
+  EXPECT_EQ(handlers.size(), 10u);
 
   // A process that never wired a handler map is told so rather than crashing.
   Ndmspc::gNdmspcHttpHandlers = nullptr;
@@ -680,6 +687,64 @@ TEST(NHttpServerMacroExportTest, WritesACombinationWithoutRunningOrRecordingAnyt
   Ndmspc::gNdmspcHttpHandlers = previousHandlers;
   Ndmspc::gNdmspcMcpTools      = previousTools;
   delete fresh;
+  delete server;
+}
+
+TEST(NHttpServerWarmupTest, LoadsTheActionForOneToolAndReportsIt)
+{
+  // A server whose resolver stands in for a deferred tool macro: it "loads" nothing, but it answers
+  // the way the real one does, so what this pins is the action's own contract - the key it hands the
+  // resolver, what it reports back, and that it refuses what it cannot act on.
+  std::map<std::string, Ndmspc::NHttpFuncPtr> handlers;
+  Ndmspc::NMcpToolMap                         tools;
+  Ndmspc::NHttpHandlerMap *                   previousHandlers = Ndmspc::gNdmspcHttpHandlers;
+  Ndmspc::NMcpToolMap *                       previousTools    = Ndmspc::gNdmspcMcpTools;
+  Ndmspc::gNdmspcHttpHandlers = &handlers;
+  Ndmspc::gNdmspcMcpTools      = &tools;
+  ASSERT_TRUE(Ndmspc::RegisterBaseActions());
+
+  auto * server = new Ndmspc::NHttpServer("", true, 10000, {}, false);
+  server->SetHttpHandlers(handlers);
+
+  // What the resolver was asked for, in order; file scope is not needed because the lambda is
+  // installed on the server and this test owns it.
+  static std::vector<std::string> asked;
+  asked.clear();
+  server->SetActionResolver([](const std::string & action) {
+    asked.push_back(action);
+    // A tool the resolver knows appears, so the answer is "it can be handled now". Anything else
+    // stays unknown, which is the failure an empty action gets.
+    return action == "ndmspc/ngnt/map";
+  });
+
+  const json warmed = json::parse(RequestJson(server, "POST", "ndmspc/warmup", {{"action", "ndmspc/ngnt/map"}}));
+  ASSERT_EQ(warmed["result"], "success") << warmed.dump();
+  EXPECT_EQ(warmed["payload"]["action"], "ndmspc/ngnt/map");
+  EXPECT_TRUE(warmed["payload"]["loaded"]);
+  EXPECT_TRUE(warmed["payload"]["ms"].is_number_integer());
+  // The requested action went to the resolver (dispatch asks about the warmup action itself first,
+  // which is why this counts rather than reading the first entry).
+  EXPECT_EQ(std::count(asked.begin(), asked.end(), std::string("ndmspc/ngnt/map")), 1);
+
+  // An action that still is not there is reported as not loaded rather than as a failure: the room
+  // simply loads it when it is called, which is what it did before warmup existed.
+  const json unknown = json::parse(RequestJson(server, "POST", "ndmspc/warmup", {{"action", "ndmspc/nope/x"}}));
+  EXPECT_EQ(unknown["result"], "success") << unknown.dump();
+  EXPECT_FALSE(unknown["payload"]["loaded"]);
+
+  // No key, no work: it says what it needs instead of resolving an empty action.
+  const json empty = json::parse(RequestJson(server, "POST", "ndmspc/warmup", json::object()));
+  EXPECT_EQ(empty["result"], "failure");
+  EXPECT_NE(empty["error"].get<std::string>().find("'action'"), std::string::npos);
+
+  // It loads, it does not read: a GET is refused.
+  const json refused = json::parse(Request(server, "GET", "ndmspc/warmup"));
+  EXPECT_EQ(refused["result"], "failure");
+  EXPECT_NE(refused["error"].get<std::string>().find("use POST"), std::string::npos);
+
+  server->SetActionResolver(nullptr);
+  Ndmspc::gNdmspcHttpHandlers = previousHandlers;
+  Ndmspc::gNdmspcMcpTools      = previousTools;
   delete server;
 }
 

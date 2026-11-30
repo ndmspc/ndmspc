@@ -184,10 +184,14 @@ class NUtils : TObject {
    * @param entry Receives the entry function recorded for the library.
    * @param sourceRoot Receives the directory the library was compiled from; its ACLiC dictionary
    *        refers to the macro by that relative path, so the caller loads it from there.
+   * @param kind Receives how the library was built, which decides how to load it: `"plain"` for a
+   *        library compiled with the compiler directly, `"aclic"` for one ACLiC produced (the
+   *        dictionary in an ACLiC library makes ROOT re-parse the macro's source on every load, which
+   *        costs seconds; a plain one loads in milliseconds).
    * @return Absolute library path, or an empty string when there is no usable cache.
    */
   static std::string PrecompiledMacro(const std::string & filename, std::string & entry,
-                                      std::string * sourceRoot = nullptr);
+                                      std::string * sourceRoot = nullptr, std::string * kind = nullptr);
 
   /**
    * @brief Run a macro, from its precompiled library when one is current, else interpreted.
@@ -201,6 +205,41 @@ class NUtils : TObject {
    * @return True when the macro was executed (either way), false when it could not be opened.
    */
   static bool ExecMacro(const std::string & filename);
+
+  /**
+   * @brief Whether the last {@link ExecMacro} ran from a precompiled library rather than interpreted.
+   *
+   * An accessor rather than an extra parameter because the signature is shared with every caller
+   * (`ndmspc-run`, `ndmspc-worker`, the test harness), and a caller that wants to report which path
+   * a macro took is the one place that asks. False before the first call.
+   */
+  static bool LastMacroLoadWasPrecompiled();
+
+  /**
+   * @brief Which path the last {@link ExecMacro} took: `"plain"`, `"aclic"` or `"interpreted"`.
+   *
+   * The three costs differ by orders of magnitude (milliseconds, seconds, seconds), so a caller that
+   * reports a load is worth telling which one it was rather than a bare yes/no. `"none"` before the
+   * first call.
+   */
+  static std::string LastMacroLoadPath();
+
+  /**
+   * @brief Build a macro's plain library if it is missing or stale, so the next load is fast.
+   *
+   * A server calls this for the macros it was given at start (`-m`), so the first use of a tool does
+   * not pay for the compile. Driven through CMake (`find_package(ROOT)` and an `add_library`), never a
+   * hand-written compiler command line, so the platform's shared-library conventions are CMake's.
+   *
+   * Best effort by design: a runtime image has no compiler, and a macro may not compile at all. The
+   * caller is told what happened and the macro is interpreted otherwise — a server must not fail to
+   * start over it.
+   *
+   * @param filename Macro file name (local; a remote macro has nowhere to be built).
+   * @param force    Build even when a current library already exists.
+   * @return The library path, or "" when nothing was built.
+   */
+  static std::string BuildMacroLibrary(const std::string & filename, bool force = false);
 
   /**
    * @brief Loads a JSON configuration file into the provided json object.
@@ -246,6 +285,33 @@ class NUtils : TObject {
    * @return The data root; never empty.
    */
   static std::string NdmspcRoot();
+
+  /**
+   * @brief The per-user directory this installation writes to: generated files, not shipped ones.
+   *
+   * Runtime state - the compiled tool libraries, the tool catalog, anything a running server produces -
+   * belongs here rather than in the data root, which may be read-only (an installed image, a shared
+   * `/usr`) and which holds what the installation ships. Resolved in order: `$NDMSPC_USER_DIR`,
+   * `$XDG_DATA_HOME/ndmspc`, `$HOME/.local/share/ndmspc`, then `/tmp/ndmspc-<uid>` as a last resort for
+   * an environment with no `HOME` (a minimal container) - a place that is at least writable.
+   *
+   * Subdirectories carry the running ROOT's version when what they hold depends on it
+   * (see {@link ToolCacheDir}).
+   *
+   * @return The user directory; never empty.
+   */
+  static std::string NdmspcUserDir();
+
+  /**
+   * @brief Where a server keeps its compiled tool libraries and tool catalog for this ROOT.
+   *
+   * `<NDMSPC_USER_DIR>/tools/<gROOT->GetVersionInt()>`. A compiled library is tied to the ROOT it was
+   * built against, so the version is part of the path and a ROOT upgrade simply starts a fresh one.
+   * The directory is created on demand and is not required to exist beforehand.
+   *
+   * @return The cache directory; never empty.
+   */
+  static std::string ToolCacheDir();
 
   /**
    * @brief Type describing raw JSON injections.

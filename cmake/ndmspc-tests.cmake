@@ -13,6 +13,13 @@
 include_guard(GLOBAL)
 
 function(ndmspc_register_test testname)
+  # Every test gets its own user directory, so nothing a test compiles or writes can land in the
+  # developer's real `~/.local/share/ndmspc` - the default location for generated state. That is not
+  # hypothetical: a test that compiles a macro used to leave `NdmspcBroken.so` and its log there.
+  # Appended to whatever environment the branch below sets.
+  set(_ndmspc_test_user_dir "${CMAKE_CURRENT_BINARY_DIR}/${testname}-user")
+  set(_ndmspc_test_env "NDMSPC_USER_DIR=${_ndmspc_test_user_dir}")
+
   if(testname MATCHES "^test_0[1-5]_")
     add_test(NAME ${testname}_thread1 COMMAND ${testname})
     set_tests_properties(${testname}_thread1 PROPERTIES ENVIRONMENT "NDMSPC_EXECUTION_MODE=thread;ROOT_MAX_THREADS=1")
@@ -78,6 +85,25 @@ function(ndmspc_register_test testname)
       endif()
     endif()
   endif()
+
+  # Append the private user directory to whatever the branch above registered. `set_tests_properties`
+  # replaces ENVIRONMENT, so this reads what was set (if anything) and adds the variable to it.
+  foreach(_t ${testname}_thread1 ${testname}_thread4 ${testname}_ipc4 ${testname}_thread1_all
+            ${testname}_thread1_odd ${testname}_thread4_all ${testname}_thread4_odd
+            ${testname}_ipc4_all ${testname}_ipc4_odd ${testname}_tcp4_all ${testname}_tcp4_odd
+            ${testname}_supervisor_first ${testname}_workers_first ${testname}_worker_interrupt
+            ${testname})
+    # Only a test this function actually registered has properties to extend.
+    get_property(_registered DIRECTORY PROPERTY TESTS)
+    if(NOT _t IN_LIST _registered)
+      continue()
+    endif()
+    get_test_property(${_t} ENVIRONMENT _existing)
+    if(NOT _existing)
+      set(_existing "")
+    endif()
+    set_tests_properties(${_t} PROPERTIES ENVIRONMENT "${_existing};${_ndmspc_test_env}")
+  endforeach()
 endfunction()
 
 function(ndmspc_add_tests)

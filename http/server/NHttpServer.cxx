@@ -69,6 +69,7 @@ namespace Ndmspc {
 NHttpHandlerMap *    gNdmspcHttpHandlers   = nullptr;
 NMcpToolMap *          gNdmspcMcpTools       = nullptr;
 bool (*gNdmspcToolLoader)()                 = nullptr;
+bool (*gNdmspcGroupLoader)(const std::string & group) = nullptr;
 NHttpServer *          gNHttpServer        = nullptr;
 NdmspcWsConnectFilter  gNdmspcWsConnectFilter = nullptr;
 
@@ -911,6 +912,13 @@ void NHttpServer::SetActionResolver(NActionResolver resolver)
   fActionResolver = resolver;
 }
 
+bool NHttpServer::ResolveAction(const std::string & action)
+{
+  if (action.empty()) return false;
+  if (fActionResolver != nullptr && fActionResolver(action)) return true;
+  return FindHttpHandler(action) != nullptr;
+}
+
 void NHttpServer::AddPublicAction(const std::string & action)
 {
   std::lock_guard<std::mutex> lock(fPublicActionsMutex);
@@ -1027,6 +1035,21 @@ void NHttpServer::ForgetPads(const std::string & key)
   // and clearing would read as having done nothing.
   if (key.empty()) fPads = json::object();
   else fPads.erase(key);
+}
+
+std::string NHttpServer::CurrentGroup()
+{
+  if (!fGroup.empty()) return fGroup;
+
+  // The same rule the `/api` bootstrap applies: the first handler key that has a group at all, and the
+  // key's own group (`ndmspc/ngnt`, not `ndmspc`). Kept in one place because both callers must agree -
+  // the room state a client is shown and the macro that is loaded for it.
+  const auto handlersCopy = GetHttpHandlers();
+  for (const auto & h : handlersCopy) {
+    const std::string group = Ndmspc::NInstanceTree::GroupOf(h.first);
+    if (!group.empty()) return group;
+  }
+  return "";
 }
 
 json NHttpServer::SessionState()
@@ -2514,21 +2537,18 @@ void NHttpServer::Dispatch(std::shared_ptr<THttpCallArg> arg, const NRequestIden
       out["state"]["authentication"]["type"] = "bearer";
     }
 
-    // The group a fresh room starts on, derived from the tools it loaded: the first one whose key has a
-    // group at all. The group is the key's own (see `NInstanceTree::GroupOf`) - everything before its
-    // last slash - so a namespaced key gives the family (`ndmspc/ngnt`), not the namespace it lives in.
-    if (fGroup.empty()) {
-      const auto handlersCopy = GetHttpHandlers();
-      for (const auto & h : handlersCopy) {
-        const std::string group = Ndmspc::NInstanceTree::GroupOf(h.first);
-        if (!group.empty()) {
-          fGroup = group;
-          break;
-        }
-      }
-    }
+    // The group a fresh room starts on, derived from the tools it loaded (see CurrentGroup, which the
+    // MCP `tools/list` asks too, so the room state and the loaded macro cannot disagree).
+    const bool groupWasEmpty = fGroup.empty();
+    if (fGroup.empty()) fGroup = CurrentGroup();
     if (!fGroup.empty()) {
       out["state"]["group"] = fGroup;
+      // The room starts on that group, so it is the tool in front of the user before anything is
+      // selected: load its macro now, exactly as a client picking it would. Otherwise the tool shown
+      // by default is the one that still has to be compiled on its first Run.
+      if (groupWasEmpty && Ndmspc::gNdmspcGroupLoader != nullptr) {
+        Ndmspc::gNdmspcGroupLoader(fGroup);
+      }
     }
   }
   else {
@@ -2645,7 +2665,7 @@ void NHttpServer::Dispatch(std::shared_ptr<THttpCallArg> arg, const NRequestIden
       // A deferred tool macro is loaded *before* the action is classified: the node check below
       // (NInstanceTree::IsNodeAction) reads the tool metadata, which only exists once its macro is
       // loaded. The resolver is a cheap no-op once nothing is left to defer.
-      if (fActionResolver != nullptr) fActionResolver(fullpath.Data());
+      ResolveAction(fullpath.Data());
       Ndmspc::NHttpFuncPtr handlerFn = FindHttpHandler(fullpath.Data());
       if (handlerFn == nullptr) {
         NLogError("Unsupported action: %s", fullpath.Data());

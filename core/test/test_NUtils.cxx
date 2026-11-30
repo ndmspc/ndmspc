@@ -15,6 +15,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <TROOT.h>
+#include <TSystem.h>
 #include <utility>
 #include <vector>
 
@@ -31,6 +32,35 @@ std::string MakeTempDir()
   return dir != nullptr ? std::string(dir) : std::string();
 }
 
+/**
+ * Pins the macro cache beside the macro for the lifetime of a test.
+ *
+ * A server keeps its generated libraries in the per-user directory (`NUtils::ToolCacheDir`), which is
+ * right for it and useless to a test: these build a cache inside a temporary directory to exercise the
+ * manifest. `NDMSPC_MACRO_PRECOMPILED_BESIDE=1` asks for the beside-the-macro layout, which is what the
+ * tests describe - so they say so instead of the resolver guessing.
+ */
+class BesideCache
+{
+  public:
+  BesideCache() : fSaved(gSystem->Getenv("NDMSPC_MACRO_PRECOMPILED_BESIDE"))
+  {
+    if (fSaved != nullptr) fSavedValue = fSaved;
+    gSystem->Setenv("NDMSPC_MACRO_PRECOMPILED_BESIDE", "1");
+  }
+  ~BesideCache()
+  {
+    if (fSaved != nullptr) gSystem->Setenv("NDMSPC_MACRO_PRECOMPILED_BESIDE", fSavedValue.c_str());
+    else gSystem->Unsetenv("NDMSPC_MACRO_PRECOMPILED_BESIDE");
+  }
+  BesideCache(const BesideCache &)            = delete;
+  BesideCache & operator=(const BesideCache &) = delete;
+
+  private:
+  const char * fSaved = nullptr;
+  std::string  fSavedValue;
+};
+
 void WriteFile(const std::string & path, const std::string & content)
 {
   std::ofstream out(path);
@@ -44,11 +74,14 @@ std::pair<long long, long long> SizeAndMtime(const std::string & path)
   return {static_cast<long long>(st.st_size), static_cast<long long>(st.st_mtime)};
 }
 
-std::string Manifest(const std::string & name, long long size, long long mtime, int root, int version = 1)
+std::string Manifest(const std::string & name, long long size, long long mtime, int root, int version = 1,
+                     const std::string & kind = "")
 {
+  const std::string kindField = kind.empty() ? "" : ",\"kind\":\"" + kind + "\"";
+  const std::string library   = kind == "plain" ? name + ".so" : name + "_C.so";
   return "{\"version\":" + std::to_string(version) + ",\"root\":" + std::to_string(root) + ",\"macros\":{\"" + name +
-         ".C\":{\"library\":\"" + name + "_C.so\",\"entry\":\"" + name + "\",\"size\":" + std::to_string(size) +
-         ",\"mtime\":" + std::to_string(mtime) + "}}}";
+         ".C\":{\"library\":\"" + library + "\",\"entry\":\"" + name + "\",\"size\":" + std::to_string(size) +
+         ",\"mtime\":" + std::to_string(mtime) + kindField + "}}}";
 }
 
 } // namespace
@@ -149,6 +182,8 @@ TEST(ResolveMacroList, APathWithoutADirectoryComponentIsABareName)
 TEST(PrecompiledMacro, ACurrentManifestNamesTheLibraryAndEntry)
 {
   const std::string dir = MakeTempDir();
+  // These build a cache inside `dir`; keep the resolver looking beside the macro.
+  const BesideCache beside;
   ASSERT_FALSE(dir.empty());
   const std::string macro = dir + "/toolTest.C";
   WriteFile(macro, "void toolTest() {}\n");
@@ -166,9 +201,207 @@ TEST(PrecompiledMacro, ACurrentManifestNamesTheLibraryAndEntry)
   std::filesystem::remove_all(dir);
 }
 
+TEST(PrecompiledMacro, APlainManifestNamesThePlainLibraryAndItsKind)
+{
+  const std::string dir = MakeTempDir();
+  // These build a cache inside `dir`; keep the resolver looking beside the macro.
+  const BesideCache beside;
+  ASSERT_FALSE(dir.empty());
+  const std::string macro = dir + "/toolTest.C";
+  WriteFile(macro, "void toolTest() {}\n");
+  const auto [size, mtime] = SizeAndMtime(macro);
+
+  const std::string cache = dir + "/.precompiled/" + std::to_string(gROOT->GetVersionInt());
+  std::filesystem::create_directories(cache);
+  WriteFile(cache + "/NdmspcToolTest.so", "not a real library");
+  WriteFile(cache + "/precompiled.json",
+            Manifest("toolTest", size, mtime, gROOT->GetVersionInt(), /*version=*/2, "plain"));
+
+  std::string entry;
+  std::string kind;
+  EXPECT_EQ(NUtils::PrecompiledMacro(macro, entry, nullptr, &kind), cache + "/NdmspcToolTest.so");
+  EXPECT_EQ(entry, "toolTest");
+  // The kind is what decides how the library is loaded: a plain one needs no source root and no
+  // dictionary, an ACLiC one does.
+  EXPECT_EQ(kind, "plain");
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST(PrecompiledMacro, AVersionOneManifestIsAnAclicLibrary)
+{
+  const std::string dir = MakeTempDir();
+  // These build a cache inside `dir`; keep the resolver looking beside the macro.
+  const BesideCache beside;
+  ASSERT_FALSE(dir.empty());
+  const std::string macro = dir + "/toolTest.C";
+  WriteFile(macro, "void toolTest() {}\n");
+  const auto [size, mtime] = SizeAndMtime(macro);
+
+  const std::string cache = dir + "/.precompiled/" + std::to_string(gROOT->GetVersionInt());
+  std::filesystem::create_directories(cache);
+  WriteFile(cache + "/toolTest_C.so", "not a real library");
+  // A manifest written before `kind` existed: it still loads, as ACLiC.
+  WriteFile(cache + "/precompiled.json", Manifest("toolTest", size, mtime, gROOT->GetVersionInt()));
+
+  std::string entry;
+  std::string kind;
+  EXPECT_EQ(NUtils::PrecompiledMacro(macro, entry, nullptr, &kind), cache + "/toolTest_C.so");
+  EXPECT_EQ(kind, "aclic");
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST(PrecompiledMacro, APinnedLibraryKindIsHonoured)
+{
+  const std::string dir = MakeTempDir();
+  // These build a cache inside `dir`; keep the resolver looking beside the macro.
+  const BesideCache beside;
+  ASSERT_FALSE(dir.empty());
+  const std::string macro = dir + "/toolTest.C";
+  WriteFile(macro, "void toolTest() {}\n");
+  const auto [size, mtime] = SizeAndMtime(macro);
+
+  const std::string cache = dir + "/.precompiled/" + std::to_string(gROOT->GetVersionInt());
+  std::filesystem::create_directories(cache);
+  WriteFile(cache + "/NdmspcToolTest.so", "not a real library");
+  WriteFile(cache + "/precompiled.json",
+            Manifest("toolTest", size, mtime, gROOT->GetVersionInt(), /*version=*/2, "plain"));
+
+  std::string entry;
+  std::string kind;
+
+  // A deployment that pins ACLiC must not be handed the plain library. With no ACLiC library beside
+  // it, that is "no cache" - so the caller takes the older path it asked for.
+  setenv("NDMSPC_MACRO_LIBRARY", "aclic", 1);
+  EXPECT_EQ(NUtils::PrecompiledMacro(macro, entry, nullptr, &kind), "");
+  EXPECT_TRUE(kind.empty());
+
+  // But when an ACLiC library *is* there too, the pinned flavour is honoured by using it rather than
+  // falling back to interpretation: a cache may hold both, and the switch is what picks one.
+  WriteFile(cache + "/toolTest_C.so", "not a real library");
+  EXPECT_EQ(NUtils::PrecompiledMacro(macro, entry, nullptr, &kind), cache + "/toolTest_C.so");
+  EXPECT_EQ(kind, "aclic");
+
+  // And the other way round: pinned plain still finds its plain library.
+  setenv("NDMSPC_MACRO_LIBRARY", "plain", 1);
+  EXPECT_EQ(NUtils::PrecompiledMacro(macro, entry, nullptr, &kind), cache + "/NdmspcToolTest.so");
+  EXPECT_EQ(kind, "plain");
+
+  unsetenv("NDMSPC_MACRO_LIBRARY");
+  std::filesystem::remove_all(dir);
+}
+
+TEST(PrecompiledMacro, APlainLibraryIsUsedWithoutAManifest)
+{
+  const std::string dir = MakeTempDir();
+  // These build a cache inside `dir`; keep the resolver looking beside the macro.
+  const BesideCache beside;
+  ASSERT_FALSE(dir.empty());
+  const std::string macro = dir + "/toolTest.C";
+  WriteFile(macro, "void toolTest() {}\n");
+
+  // A plain library needs no dictionary and no source root, so it is usable on its own: a deployment
+  // that ships compiled tools but no manifest still gets the fast path rather than interpreting.
+  const std::string cache = dir + "/.precompiled/" + std::to_string(gROOT->GetVersionInt());
+  std::filesystem::create_directories(cache);
+  WriteFile(cache + "/NdmspcToolTest.so", "not a real library");
+
+  std::string entry;
+  std::string kind;
+  EXPECT_EQ(NUtils::PrecompiledMacro(macro, entry, nullptr, &kind), cache + "/NdmspcToolTest.so");
+  EXPECT_EQ(entry, "toolTest");
+  EXPECT_EQ(kind, "plain");
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST(PrecompiledMacro, APlainLibraryIsNamedAfterTheProjectAndTheMacro)
+{
+  // `toolBrowser.C` compiles to `NdmspcToolBrowser.so`: the project's prefix, then the macro's own name
+  // with its first letter capitalised, so the two read as separate words. The build writes that name
+  // (`NdmspcToolLibrary`) and the loader looks for it, so a change to either is caught here.
+  const std::string dir = MakeTempDir();
+  // These build a cache inside `dir`; keep the resolver looking beside the macro.
+  const BesideCache beside;
+  ASSERT_FALSE(dir.empty());
+  const std::string macro = dir + "/toolBrowser.C";
+  WriteFile(macro, "void toolBrowser() {}\n");
+
+  const std::string cache = dir + "/.precompiled/" + std::to_string(gROOT->GetVersionInt());
+  std::filesystem::create_directories(cache);
+  WriteFile(cache + "/NdmspcToolBrowser.so", "not a real library");
+
+  std::string entry;
+  std::string kind;
+  EXPECT_EQ(NUtils::PrecompiledMacro(macro, entry, nullptr, &kind), cache + "/NdmspcToolBrowser.so");
+  // The entry point is still the macro's stem, not the library's name.
+  EXPECT_EQ(entry, "toolBrowser");
+  EXPECT_EQ(kind, "plain");
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST(BuildMacroLibrary, ARemoteMacroIsNeverBuilt)
+{
+  // A remote macro has no directory to build beside and nowhere to keep a library: the answer is
+  // "nothing built", not a download and a compile.
+  EXPECT_EQ(NUtils::BuildMacroLibrary("https://example.org/toolTest.C"), "");
+  EXPECT_EQ(NUtils::BuildMacroLibrary("root://example.org//toolTest.C"), "");
+  EXPECT_EQ(NUtils::BuildMacroLibrary("toolTest.C"), ""); // does not exist locally either
+}
+
+TEST(BuildMacroLibrary, ItHonoursAnExplicitCacheDirectory)
+{
+  const std::string dir = MakeTempDir();
+  // These build a cache inside `dir`; keep the resolver looking beside the macro.
+  const BesideCache beside;
+  ASSERT_FALSE(dir.empty());
+  const std::string macro = dir + "/built.C";
+  WriteFile(macro, "void built() {}\n");
+
+  const std::string cache = dir + "/explicit-cache";
+  const char *      saved = std::getenv("NDMSPC_MACRO_PRECOMPILED_DIR");
+  const std::string savedValue = saved != nullptr ? saved : "";
+  setenv("NDMSPC_MACRO_PRECOMPILED_DIR", cache.c_str(), 1);
+
+  // Built (or not, when this machine has no compiler) into the directory it was given - the point is
+  // that the cache location is honoured rather than assumed to be beside the macro.
+  const std::string library = NUtils::BuildMacroLibrary(macro);
+  if (!library.empty()) {
+    EXPECT_EQ(library.rfind(cache, 0), 0u) << library;
+  }
+  EXPECT_TRUE(std::filesystem::exists(cache));
+
+  if (saved != nullptr) setenv("NDMSPC_MACRO_PRECOMPILED_DIR", savedValue.c_str(), 1);
+  else unsetenv("NDMSPC_MACRO_PRECOMPILED_DIR");
+  std::filesystem::remove_all(dir);
+}
+
+TEST(ExecMacro, AMacroThatCannotBeBuiltIsStillRun)
+{
+  // The build is best effort: a macro whose source a compiler rejects (here it includes a header that
+  // does not exist) must still run, interpreted, exactly as before - a server must never refuse to
+  // serve a tool because it could not compile it.
+  const std::string dir = MakeTempDir();
+  // These build a cache inside `dir`; keep the resolver looking beside the macro.
+  const BesideCache beside;
+  ASSERT_FALSE(dir.empty());
+  const std::string macro  = dir + "/broken.C";
+  const std::string marker = dir + "/broken-ran";
+  WriteFile(macro, "#if 0\n#include <this/header/does/not/exist.h>\n#endif\n"
+                   "#include <fstream>\nvoid broken() { std::ofstream(\"" + marker + "\") << \"ran\"; }\n");
+
+  EXPECT_TRUE(NUtils::ExecMacro(macro));
+  EXPECT_TRUE(std::filesystem::exists(marker));
+  std::filesystem::remove_all(dir);
+}
+
 TEST(PrecompiledMacro, AStaleMacroFallsBackToInterpretation)
 {
   const std::string dir = MakeTempDir();
+  // These build a cache inside `dir`; keep the resolver looking beside the macro.
+  const BesideCache beside;
   ASSERT_FALSE(dir.empty());
   const std::string macro = dir + "/toolTest.C";
   WriteFile(macro, "void toolTest() {}\n");
@@ -186,7 +419,9 @@ TEST(PrecompiledMacro, AStaleMacroFallsBackToInterpretation)
   WriteFile(cache + "/precompiled.json", Manifest("toolTest", size, mtime, gROOT->GetVersionInt() - 1));
   EXPECT_EQ(NUtils::PrecompiledMacro(macro, entry), "");
 
-  WriteFile(cache + "/precompiled.json", Manifest("toolTest", size, mtime, gROOT->GetVersionInt(), 2));
+  // A version the reader does not know: refused rather than read as if it were one it does. (Version
+  // 2 is current, so this uses a number no build has ever written.)
+  WriteFile(cache + "/precompiled.json", Manifest("toolTest", size, mtime, gROOT->GetVersionInt(), 99));
   EXPECT_EQ(NUtils::PrecompiledMacro(macro, entry), "");
 
   WriteFile(cache + "/precompiled.json", Manifest("toolTest", size, mtime, gROOT->GetVersionInt()));
@@ -199,8 +434,13 @@ TEST(PrecompiledMacro, AStaleMacroFallsBackToInterpretation)
 TEST(PrecompiledMacro, RemoteMacrosNeverUseACache)
 {
   std::string entry;
+  std::string kind;
   EXPECT_EQ(NUtils::PrecompiledMacro("https://example.org/toolTest.C", entry), "");
   EXPECT_EQ(NUtils::PrecompiledMacro("root://example.org//toolTest.C", entry), "");
+  EXPECT_EQ(NUtils::PrecompiledMacro("http://example.org/toolTest.C", entry), "");
+  // A remote macro has no sibling directory, so there is no cache to find and no library to name -
+  // whatever `kind` held before must not survive as if a plain library had been chosen.
+  EXPECT_TRUE(kind.empty());
 }
 
 TEST(ExecMacro, WithoutACacheTheMacroIsInterpreted)

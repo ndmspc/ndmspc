@@ -6,6 +6,7 @@
 
 #include "NBaseActions.h"
 
+#include <chrono>
 #include <map>
 #include <string>
 #include <vector>
@@ -272,6 +273,15 @@ bool RegisterBaseActions()
       wsOut["payload"]["group"]   = group;
       httpOut["result"]           = "success";
       httpOut["payload"]["group"] = group;
+
+      // Picking a tool is a client saying which tool it is about to use, so that group's macros are
+      // loaded here rather than on its first action: the load lands while the user is still filling
+      // the form, and the first Run pays nothing. Best effort - a group whose macro is already loaded,
+      // or one with no macro of its own, is a no-op, and a failure only means the tool loads on its
+      // first call as it did before.
+      if (Ndmspc::gNdmspcGroupLoader != nullptr && !group.empty()) {
+        Ndmspc::gNdmspcGroupLoader(group);
+      }
 
       // A session belongs to a group, so the room's session follows the group it is looking at: that
       // group's own session becomes the one everyone is on. Otherwise a group with sessions would have
@@ -540,6 +550,59 @@ bool RegisterBaseActions()
     // Whether a stored file here can be named by URL at all: a client offers the choice of form only
     // when it can make a difference (`fileUrl` picks it).
     httpOut["payload"]["fileUrls"] = fileUrls;
+  };
+
+  // Load the tool macro behind one action, without running it. A tool that a deployment deferred
+  // otherwise loads inside the first real call made to it, so that call pays for the load; a client
+  // that knows which tool its user just picked can ask for it here instead, at a moment when
+  // nothing is waiting on the answer. A separate action rather than the tool's own entry action:
+  // this touches no room state, and it works for a macro that declares no tool group at all.
+  Ndmspc::RegisterMcpTool("ndmspc/warmup", {
+      .description = "Load the tool macro behind one action, so its first real call does not pay for the "
+                     "load. Answers with whether the action can now be handled, and how long it took.",
+      .methods     = {"POST"},
+      .inputSchema = {{"properties",
+                       {{"action",
+                         {{"type", "string"},
+                          {"description", "The handler key to make available, e.g. 'ndmspc/ngnt/map'."}}}}}},
+      .control     = "warmup",
+      .explorer    = false, // a platform control: a client calls it for a tool, there is no step to offer
+  });
+
+  handlers["ndmspc/warmup"] = [](std::string method, json & httpIn, json & httpOut, json & /*wsOut*/,
+                                 std::map<std::string, TObject *> & /*inputs*/) {
+    auto server = Ndmspc::gNHttpServer;
+    if (server == nullptr) {
+      httpOut["result"] = "failure";
+      httpOut["error"]  = "No server to load a tool on";
+      return;
+    }
+    if (method.find("POST") == std::string::npos) {
+      httpOut["result"] = "failure";
+      httpOut["error"]  = "Unsupported HTTP method for warmup: use POST";
+      return;
+    }
+
+    const json        args   = httpIn.is_object() ? httpIn : json::object();
+    const std::string action = args.value("action", std::string());
+    if (action.empty()) {
+      httpOut["result"] = "failure";
+      httpOut["error"]  = "warmup needs an 'action' naming the handler key to load";
+      return;
+    }
+
+    // Timed here rather than in the caller: what a client wants to know is what the wait cost, and
+    // the resolver is where the work happens. An action already served answers in microseconds, so
+    // warming a tool twice is visibly free.
+    const auto start  = std::chrono::steady_clock::now();
+    const bool loaded = server->ResolveAction(action);
+    const auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+
+    httpOut["result"]            = "success";
+    httpOut["payload"]["action"] = action;
+    httpOut["payload"]["loaded"] = loaded;
+    httpOut["payload"]["ms"]     = static_cast<long long>(elapsedMs);
   };
 
   return true;

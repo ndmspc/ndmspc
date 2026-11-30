@@ -1015,6 +1015,56 @@ function(RootLib PACKAGE SRCS DEPLIBS)
   install(FILES ${CMAKE_CURRENT_BINARY_DIR}/lib${PACKAGE}_rdict.pcm ${CMAKE_CURRENT_BINARY_DIR}/lib${PACKAGE}.rootmap DESTINATION ${CMAKE_INSTALL_LIBDIR})
 endfunction()
 
+# Build a tool macro as a plain shared library, for `NUtils::ExecMacro` to load.
+#
+# A tool macro is an ordinary `.C` file, not a library source: this wraps it in a target so CMake —
+# not a hand-written compiler command line — produces the library. That is what makes it portable:
+# `-shared`/`-dynamiclib`, the `.so`/`.dylib` suffix, the RPATH (or macOS install_name) that lets the
+# library find `libNdmspcCore`/`libNdmspcHttp` at run time, and the ROOT include and library
+# directories are all CMake's business rather than a script's guess.
+#
+# Why a plain library at all: an ACLiC library carries a dictionary whose payload is
+# `#include "<macro>.C"`, so ROOT re-parses the whole macro (and every ndmspc header it pulls in) on
+# every load — measured at 2.6-8.4 s for the bundled tools. A plain library has no such payload and
+# loads in tens of milliseconds.
+#
+# The output is named `<stem><suffix>` (no `_C` suffix, which would make ROOT treat it as an ACLiC
+# library) in `OUTPUT_DIR`, which is where `precompile-macros.sh` and `NUtils` look for it.
+#
+#   TARGET      the CMake target name
+#   MACRO       the macro source (`<dir>/<stem>.C`); the stem is the entry point
+#   OUTPUT_DIR  directory the library is written to
+#   DEPLIBS     libraries to link; the ROOT libraries are added automatically
+function(NdmspcToolLibrary TARGET MACRO OUTPUT_DIR DEPLIBS)
+  get_filename_component(_stem "${MACRO}" NAME_WE)
+  # `toolBrowser` -> `ToolBrowser`, so the library reads `NdmspcToolBrowser` rather than
+  # `NdmspctoolBrowser`: the prefix and the macro's name are two words.
+  string(SUBSTRING "${_stem}" 0 1 _first)
+  string(TOUPPER "${_first}" _first_upper)
+  string(SUBSTRING "${_stem}" 1 -1 _rest)
+  set(_library "Ndmspc${_first_upper}${_rest}")
+  add_library(${TARGET} SHARED "${MACRO}")
+  # The macro defines `<stem>()` at global scope, which the loader calls by name.
+  target_link_libraries(${TARGET} ${ROOT_LIBRARIES} ${DEPLIBS})
+  include_directories(${ROOT_INCLUDE_DIR})
+  # ROOT's own libraries live in its libdir (lib64/root on Fedora), which is not a default search
+  # path: the top-level `link_directories` is scoped to where it was set, so this target needs it too.
+  target_link_directories(${TARGET} PRIVATE ${ROOT_LIBRARY_DIR})
+  set_target_properties(${TARGET} PROPERTIES
+    # `NdmspcToolBrowser` for `toolBrowser.C`: the library is a product of this project, and the name
+    # says so beside the macros and ROOT's own libraries. The entry point stays the macro's stem.
+    OUTPUT_NAME "${_library}"
+    LIBRARY_OUTPUT_DIRECTORY "${OUTPUT_DIR}"
+    # A plain library is not a ROOT dictionary: no `lib` prefix and no `_C` suffix, so neither ROOT
+    # nor the loader mistakes it for one.
+    PREFIX ""
+    # Its dependencies live in the install prefix's lib directory, which is not a default search
+    # path: RPATH (install_name on macOS) is what lets it be loaded from anywhere.
+    INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}"
+    BUILD_WITH_INSTALL_RPATH TRUE
+  )
+endfunction()
+
 function(RootBin PACKAGE SRCS DEPLIBS)
   include_directories( "${CMAKE_CURRENT_SOURCE_DIR}")
   link_directories( "${CMAKE_CURRENT_BINARY_DIR}")

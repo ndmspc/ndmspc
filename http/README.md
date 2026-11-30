@@ -149,34 +149,72 @@ If either issuer or audience is configured, both are required. The server perfor
 ### Precompiled tool macros
 
 A room starts by executing its `-m` macros through cling. The installed tool macros are read-only, so
-an image can compile them once into ACLiC libraries and load those at startup instead:
+an image can compile them once and load them instead:
 
-- `scripts/precompile-macros.sh [macro-dir]` compiles every no-argument `<stem>()` macro in
-  `tools` into `<macro-dir>/.precompiled/<gROOT->GetVersionInt()>/<stem>_C.so` and writes the
-  manifest `precompiled.json` beside them. The container image runs it after installing the RPMs; a
-  non-container installation can run the installed copy once.
-- At startup `NUtils::ExecMacro` loads the library and calls the entry when the manifest matches the
-  running ROOT and the macro's size and mtime. A changed macro, a different ROOT, a missing library or
-  a macro with arguments falls back to interpreting the macro exactly as before.
-- `NDMSPC_MACRO_PRECOMPILED=0` (`false`, `no`, `off` also work) forces the interpreted path;
-  `NDMSPC_MACRO_PRECOMPILED_DIR` points at a cache directory other than the macro's own.
-- User macros, remote (`http://`, `https://`, `root://`) macros and macros that take arguments are
-  never precompiled and keep working interpreted.
-- The server logs how long each macro took (`Macro '…' loaded in N ms`) and the total
-  (`Tool macros: N loaded in M ms, K deferred`), so the startup cost is visible without a profiler.
-- **No tool macro is loaded at startup.** Only the server's own base actions exist until a request
-  needs a tool; the macro is then loaded on the action worker (its own `Deferred macro … loaded in
-  N ms` line) and its handlers are installed. The bundled tools (`toolNgnt`, `toolBrowser`, `toolSlurm`)
-  also publish their entry action as a placeholder, so their group stays visible in `/api`.
-- **`tools/list` does not load macros when a catalog is present.** The image build writes
-  `<macros>/.precompiled/<root>/tools.catalog.json` (`ndmspc-server --write-tool-catalog`), and the
-  list is served from it; a tool's macro loads the first time one of its actions is called. That is
-  what keeps opening a room from loading every tool. `NDMSPC_TOOL_CATALOG=<path>` uses another file;
-  with no file (a checkout, a macro being edited) the old behaviour is kept and `tools/list` loads the
-  deferred macros. `NDMSPC_TOOL_CATALOG=none` forces that fallback even when a catalog exists, and a
-  developer can regenerate one from a checkout with `ndmspc-server --write-tool-catalog <path>`.
-- `NDMSPC_PRELOAD_TOOLS` names macros to load at startup instead: comma-separated base names (with
-  or without `.C`), or `all`/`*` for every one — e.g. `NDMSPC_PRELOAD_TOOLS=toolNgnt,toolSlurm`.
+- **A plain shared library per tool is what the server loads.** `tools/<tool>.C` is built as a real
+  shared library (`NdmspcToolLibrary`, a CMake target — so `-shared`/`-dynamiclib`, the `.so`/`.dylib`
+  suffix and the RPATH that finds `libNdmspcCore` are CMake's business on every platform) into
+  `<NDMSPC_USER_DIR>/tools/<root>/Ndmspc<Tool>.so`, and `NUtils::ExecMacro` loads that, declares its entry and
+  calls it. Measured: **13–16 ms** per tool.
+- **Why not ACLiC.** An ACLiC library carries a dictionary whose payload is `#include "<macro>.C"`, so
+  ROOT re-parses the macro — 2 600 lines, 24 includes, five ndmspc headers at ~1.5 s each and
+  `nlohmann/json.hpp` at 1.27 s — on *every* load: **2.6–8.4 s** per tool. A plain library has no such
+  payload. The ACLiC library is still built and used as the fallback for a macro the plain build
+  cannot handle.
+- `scripts/precompile-macros.sh [macro-dir]` writes `precompiled.json` beside them: for each macro its
+  library, entry, `kind` (`plain`/`aclic`), `size` and `mtime`. A changed macro, a different ROOT or a
+  missing library falls back to ACLiC and then to interpretation, and the log says which:
+  `Macro '…' loaded in N ms (plain|aclic|interpreted)`.
+- `NDMSPC_MACRO_LIBRARY=aclic` (or `plain`) pins a flavour — the switch between the older ACLiC path
+  and this one; a record of the other kind is treated as "no cache", so the load takes the path asked
+  for. `NDMSPC_MACRO_PRECOMPILED=0` forces interpretation, and `NDMSPC_MACRO_PRECOMPILED_DIR` points at
+  a cache other than the macro's own.
+- **A plain server builds the libraries it needs.** At start, every macro named with `-m` gets a plain
+  library if it has none that is current, so the first use of a tool pays nothing; a second start
+  builds nothing (`Tool macro libraries: N ready in 0 ms`). The build is driven through CMake
+  (`find_package(ROOT)` + `add_library`), so the platform's shared-library flags, suffix and RPATH are
+  CMake's rather than a hand-written compiler line. It is best effort: a macro that will not compile,
+  or a host with no compiler (the runtime image), is interpreted - a start never fails over it, and the
+  reason is logged once. `NDMSPC_MACRO_BUILD=0` turns it off.
+- Where such a library goes: `NDMSPC_MACRO_PRECOMPILED_DIR` if set, else beside the macro
+  (`<macro dir>/.precompiled/<root>/`), else - when that is not writable, as in an installed image -
+  the per-user cache `$XDG_CACHE_HOME/ndmspc/tool-libs/<root>` (or `~/.cache/...`).
+- `./scripts/make.sh install` builds the plain libraries (the CMake target), copies them into the
+  installed tree, runs the ACLiC stage beside them and writes the catalog. `--manifest-only` compiles
+  nothing and only rewrites the manifest — which is what the runtime image stage does, since it has no
+  compiler: its libraries arrive from the builder stage, and `--manifest-only` matches them to the
+  macros the RPMs installed.
+- User macros and remote (`http://`, `https://`, `root://`) macros are never precompiled — there is no
+  build step that could have seen them, and a remote macro has no sibling directory to hold a cache —
+  so they are interpreted by `OpenMacro`/`TMacro::Exec`, which reads local paths and URLs alike. A
+  macro that takes arguments is interpreted too, since it is not called as `<stem>()`.
+- The server logs how long each macro took and which path it took —
+  `Macro '…' loaded in N ms (plain|aclic|interpreted)` — plus the total
+  (`Tool macros: N loaded in M ms, K deferred`), so the cost is visible without a profiler.
+- **No tool macro is loaded at startup.** Only the server's own base actions exist until a tool is
+  selected or called; the macro is then loaded on the action worker (its own `Deferred macro … loaded
+  in N ms (plain|aclic|interpreted)` line) and its handlers are installed. The bundled tools
+  (`toolNgnt`, `toolBrowser`, `toolSlurm`) also publish their entry action as a placeholder, so their
+  group stays visible in `/api`. The effective policy is logged once at start:
+  `Tool macros: preload=all|<names>|none`.
+- **Selecting a tool loads it: `ndmspc/warmup`.** `POST {"action": "<handler key>"}` asks the server
+  to load the macro behind one action without running it, and answers
+  `{"result":"success","payload":{"action":…,"loaded":true|false,"ms":N}}`. `ndmspc-ui` calls it when
+  a tool is picked, so the load lands where nothing is waiting on an answer rather than inside the
+  first Run. `loaded: false` is not an error — the tool simply loads on its first call.
+- **`tools/list` does not load macros when a catalog is present.** `./scripts/make.sh install` and
+  the image build write `<NDMSPC_USER_DIR>/tools/<root>/tools.catalog.json`
+  (`ndmspc-server --write-tool-catalog auto`), and the list is served from it. `NDMSPC_TOOL_CATALOG=<path>`
+  uses another file. With **no** catalog (a checkout before an install) the list still avoids loading
+  a tool: the bundled tools are described from their entry-action placeholders, and only the deferred
+  macros that declare **no** tool group are loaded — a macro like `-m ~/myTool.C` cannot be described
+  without being run. `NDMSPC_TOOL_CATALOG=none` forces that path even when a catalog exists; a
+  developer can regenerate one with `ndmspc-server --write-tool-catalog auto`. A catalog record is
+  used only while its macro is unloaded, so a tool that has been loaded is published with its live
+  metadata.
+- `--preload-tools <list|all>` (or `NDMSPC_PRELOAD_TOOLS`, comma-separated base names with or without
+  `.C`, `all`/`*` for every one — e.g. `NDMSPC_PRELOAD_TOOLS=toolNgnt,toolSlurm`) loads macros before
+  the server listens instead of deferring them; the flag wins when both are given.
   `NDMSPC_DEFER_TOOLS=0` is the old switch and still preloads everything.
 
 The `/api` root bootstrap also reports the interpreter in `state.server.root`, beside the

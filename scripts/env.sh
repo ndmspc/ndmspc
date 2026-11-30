@@ -18,3 +18,9 @@ else
 fi
 export CPLUS_INCLUDE_PATH="$PROJECT_DIR/include/ndmspc:$PROJECT_DIR/include:$CPLUS_INCLUDE_PATH"
 # export ROOT_INCLUDE_PATH="$PROJECT_DIR/include/ndmspc:$PROJECT_DIR/include:$ROOT_INCLUDE_PATH"
+
+# A tool macro is deferred: it loads when the tool is first selected in the interface or called, so
+# a start pays nothing for tools nobody uses. Set this (as a comma-separated list of macro base
+# names, or `all`) to load them before the server listens - `ndmspc-server --preload-tools all` does
+# the same for one run. Leave it unset to keep the default.
+# export NDMSPC_PRELOAD_TOOLS=all

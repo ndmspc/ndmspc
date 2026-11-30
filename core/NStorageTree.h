@@ -244,8 +244,14 @@ class NStorageTree : public TObject {
   NParameterRanges *                 fParameterRanges{nullptr};     ///< Parameter min/max, stored beside the tree
   Bool_t                             fOwnsParameterRanges{kTRUE};  ///< False when the file's user info owns them
 
+  // The version is 2 because `fParameterRanges` and `fOwnsParameterRanges` were added to a class that
+  // was still version 1. Both are persistent, and a changed in-memory layout under an unchanged version
+  // makes ROOT read an old file with the new layout - "same version (=1) ... different checksum", with
+  // those two members reported missing - and refuse to write it back. With the bump ROOT reads a
+  // version-1 file by its own layout (the ranges are simply absent, as they are for a file written
+  // before ranges existed) and writes version 2 from here on.
   /// \cond CLASSIMP
-  ClassDef(NStorageTree, 1);
+  ClassDef(NStorageTree, 2);
   /// \endcond;
 };
 } // namespace Ndmspc

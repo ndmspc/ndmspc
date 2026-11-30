@@ -76,7 +76,8 @@ bool LoadDeferredMacroAt(std::vector<DeferredMacro>::iterator it, const std::str
   }
   const double elapsedMs =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-  NLogInfo("Deferred macro '%s' loaded in %.0f ms", it->path.c_str(), elapsedMs);
+  const std::string loadPath = Ndmspc::NUtils::LastMacroLoadPath();
+  NLogInfo("Deferred macro '%s' loaded in %.0f ms (%s)", it->path.c_str(), elapsedMs, loadPath.c_str());
   gDeferredMacros.erase(it);
   return true;
 }
@@ -115,6 +116,51 @@ bool LoadDeferredMacro(const std::string & action)
     // It loaded but does not serve this action; it is gone, so `i` now names the next one.
   }
   return false;
+}
+
+/// Load the deferred macros that serve a tool group, when the room is told to look at that group.
+///
+/// The tool picker is where a client says which tool it is about to use, so the group's macro is loaded
+/// there - while the user is still filling the form - instead of on its first action. Only macros whose
+/// declared routing names the group are touched: a macro we know nothing about has no group to match,
+/// and is left to the resolver.
+///
+/// Runs on the action worker (the group action is an action), so it never races another action.
+bool LoadGroupMacros(const std::string & group)
+{
+  std::lock_guard<std::mutex> lock(gDeferredMutex);
+
+  // A routing prefix is a handler-key prefix (`ndmspc/ngnt/`), but a picker names the group as the
+  // tool list shows it (`ndmspc_ngnt` - slashes flattened to underscores). Normalise the client's
+  // form to a key, then compare against each prefix with its trailing slash dropped.
+  std::string keyGroup = group;
+  std::replace(keyGroup.begin(), keyGroup.end(), '_', '/');
+
+  bool loaded = false;
+  for (auto it = gDeferredMacros.begin(); it != gDeferredMacros.end();) {
+    const bool serves =
+        std::any_of(it->prefixes.begin(), it->prefixes.end(), [&keyGroup](const std::string & prefix) {
+          // `ndmspc/ngnt/` is the group `ndmspc/ngnt`.
+          const std::string bare = prefix.back() == '/' ? prefix.substr(0, prefix.size() - 1) : prefix;
+          return keyGroup == bare;
+        });
+    if (!serves) {
+      ++it;
+      continue;
+    }
+    // LoadDeferredMacroAt erases the entry on success, so its iterator may be gone: remember the path
+    // and re-find the position rather than stepping a stale iterator.
+    const std::string path = it->path;
+    if (LoadDeferredMacroAt(it, "group '" + group + "'")) {
+      loaded = true;
+      it     = std::find_if(gDeferredMacros.begin(), gDeferredMacros.end(),
+                            [&path](const DeferredMacro & entry) { return entry.path == path; });
+    }
+    else {
+      ++it;
+    }
+  }
+  return loaded;
 }
 
 /// The placeholder at a deferred tool's entry action. The server resolves the action before this is
@@ -163,8 +209,47 @@ bool LoadAllDeferredMacros()
     }
     const double elapsedMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    NLogInfo("Deferred macro '%s' loaded in %.0f ms", macro.path.c_str(), elapsedMs);
+    const std::string loadPath = Ndmspc::NUtils::LastMacroLoadPath();
+    NLogInfo("Deferred macro '%s' loaded in %.0f ms (%s)", macro.path.c_str(), elapsedMs, loadPath.c_str());
     gDeferredMacros.erase(gDeferredMacros.begin());
+  }
+  return true;
+}
+
+/// Load the deferred macros that declare no tool group, and only those.
+///
+/// This is what a tool list needs from a server that has no catalog: the bundled tools publish an
+/// entry-action placeholder (see kToolRouting), so the list can describe their group without running
+/// their macros - and their macros stay out of memory until the tool is selected. A macro that
+/// declares nothing, though, cannot be described without being run: the server cannot read a macro's
+/// tool metadata any other way, so `-m ~/myTool.C` is loaded here exactly as it always was.
+bool LoadUndeclaredDeferredMacros()
+{
+  std::lock_guard<std::mutex> lock(gDeferredMutex);
+
+  std::size_t i = 0;
+  while (i < gDeferredMacros.size()) {
+    if (!gDeferredMacros[i].prefixes.empty()) {
+      ++i;
+      continue;
+    }
+    const DeferredMacro macro  = gDeferredMacros[i];
+    const auto           start = std::chrono::steady_clock::now();
+    NLogInfo("Deferred macro '%s' declares no tool group; loading it for the list ...", macro.path.c_str());
+    if (!Ndmspc::NUtils::ExecMacro(macro.path)) {
+      NLogError("Deferred macro '%s' failed to load; it stays deferred", macro.path.c_str());
+      // Left in place so a later request retries it, as it always did.
+      ++i;
+      continue;
+    }
+    if (Ndmspc::gNHttpServer != nullptr && Ndmspc::gNdmspcHttpHandlers != nullptr) {
+      Ndmspc::gNHttpServer->SetHttpHandlers(*Ndmspc::gNdmspcHttpHandlers);
+    }
+    const double elapsedMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const std::string loadPath = Ndmspc::NUtils::LastMacroLoadPath();
+    NLogInfo("Deferred macro '%s' loaded in %.0f ms (%s)", macro.path.c_str(), elapsedMs, loadPath.c_str());
+    gDeferredMacros.erase(gDeferredMacros.begin() + static_cast<std::ptrdiff_t>(i));
   }
   return true;
 }
@@ -367,6 +452,15 @@ int main(int argc, char ** argv)
   app.add_flag("--no-default-tools", noDefaultTools,
                "Load only the macros named with -m: the default tools (toolNgnt.C, toolBrowser.C) are "
                "otherwise loaded beside them (NDMSPC_NO_DEFAULT_TOOLS=1 does the same)");
+  // A tool macro is deferred: it loads when the tool is first selected or called, so a start pays
+  // nothing for a tool nobody uses. This asks for some (or all) of them to be loaded before the
+  // server listens, for a deployment that would rather serve a fully warm server - the same thing
+  // NDMSPC_PRELOAD_TOOLS names; the flag wins when both are given.
+  std::string preloadTools;
+  app.add_option("--preload-tools", preloadTools,
+                 "Load these macros before serving instead of deferring them: comma-separated base names "
+                 "(with or without .C), or 'all'/'*' for every one. Deferred by default, so a tool loads "
+                 "when it is first selected or called (NDMSPC_PRELOAD_TOOLS does the same)");
   app.add_option("-b,--batch", batch, "Batch mode without graphics (default: true)");
   std::string htmlDir = "";
   app.add_option("--html", htmlDir, "Directory with static assets (default: empty, use built-in)");
@@ -420,14 +514,16 @@ int main(int argc, char ** argv)
   // (see NMcpServer::BuildTools); with no file it loads them as before.
   std::string catalogPath;
   app.add_option("--write-tool-catalog", catalogPath,
-                 "Write the MCP tool catalog to this file and exit (used by the image build; a "
-                 "developer can also point NDMSPC_TOOL_CATALOG at the result)");
+                 "Write the MCP tool catalog to this file and exit; 'auto' writes it where a server "
+                 "looks for one (<NDMSPC_ROOT>/tools/.precompiled/<root>/tools.catalog.json). The "
+                 "catalog is what lets tools/list answer without loading a macro (used by the image "
+                 "build and by `make.sh install`; NDMSPC_TOOL_CATALOG can also point at the result)");
   AddOidcOptions(&app, oidcConfig);
   AddX509Options(&app, x509Config);
 
   app.callback([&rootApp, &port, &macroFilename, &noDefaultTools, &batch, &htmlDir, &noHistory, &heartbeat_ms,
                 &withMcp, &withFileUrl, &withRooms, &withWs, &oidcConfig, &x509Config, &httpThreads,
-                &catalogPath]() {
+                &catalogPath, &preloadTools]() {
     gROOT->SetBatch(batch);
     PrepareOidcConfig(oidcConfig, x509Config);
 
@@ -541,14 +637,16 @@ int main(int argc, char ** argv)
       // The catalog is generated from the same list a server starts with (see the generator branch),
       // so a tool the deployment does not load is not published by it either.
 
-      // Nothing but the server's own base actions is loaded at startup. NDMSPC_PRELOAD_TOOLS names
-      // the macros to load eagerly: comma-separated base names, with or without `.C`, and `all`/`*`
-      // for every one. NDMSPC_DEFER_TOOLS=0 is kept as the old way of asking for them all.
+      // Nothing but the server's own base actions is loaded at startup. A tool macro is deferred and
+      // loads when its tool is first selected or called (see ndmspc/warmup, NBaseActions). This
+      // asks for some (or all) of them up front: --preload-tools, or NDMSPC_PRELOAD_TOOLS as
+      // comma-separated base names (with or without `.C`) and `all`/`*` for every one; the flag
+      // wins when both name something. NDMSPC_DEFER_TOOLS=0 is kept as the old way of asking for
+      // them all.
       bool                  preloadAll = false;
       std::set<std::string> preload;
-      if (const char * preloadEnv = gSystem->Getenv("NDMSPC_PRELOAD_TOOLS")) {
-        const std::string list(preloadEnv);
-        std::size_t       pos = 0;
+      const auto addPreload = [&preloadAll, &preload](const std::string & list) {
+        std::size_t pos = 0;
         while (pos <= list.size()) {
           const std::size_t comma = list.find(',', pos);
           std::string       item  = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
@@ -567,10 +665,46 @@ int main(int argc, char ** argv)
           if (comma == std::string::npos) break;
           pos = comma + 1;
         }
+      };
+      if (!preloadTools.empty()) {
+        addPreload(preloadTools);
+      }
+      else if (const char * preloadEnv = gSystem->Getenv("NDMSPC_PRELOAD_TOOLS")) {
+        addPreload(preloadEnv);
       }
       if (const char * deferEnv = gSystem->Getenv("NDMSPC_DEFER_TOOLS")) {
         const std::string value(deferEnv);
         if (value == "0" || value == "false" || value == "no" || value == "off") preloadAll = true;
+      }
+      if (preloadAll) {
+        NLogInfo("Tool macros: preload=all");
+      }
+      else if (!preload.empty()) {
+        std::string names;
+        for (const auto & one : preload) names += (names.empty() ? "" : ",") + one;
+        NLogInfo("Tool macros: preload=%s", names.c_str());
+      }
+      else {
+        NLogInfo("Tool macros: preload=none (each loads when its tool is selected or called)");
+      }
+
+      // Build a plain library for every macro this server was given, so nothing has to be compiled
+      // when the tool is first selected or called. Out-of-date libraries are rebuilt, current ones are
+      // left alone, and a macro that cannot be built (no compiler, a runtime image, a broken macro) is
+      // simply interpreted later - a start never fails over this. `NDMSPC_MACRO_BUILD=0` turns it off.
+      {
+        const auto  buildStart = std::chrono::steady_clock::now();
+        std::size_t built      = 0;
+        for (const auto & macro : macros) {
+          if (macro.find("://") != std::string::npos) continue; // a remote macro has nowhere to build
+          if (gSystem->AccessPathName(macro.c_str())) continue;  // already reported as skipped below
+          if (!Ndmspc::NUtils::BuildMacroLibrary(macro).empty()) ++built;
+        }
+        const double buildMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - buildStart).count();
+        if (built > 0) {
+          NLogInfo("Tool macro libraries: %zu ready in %.0f ms", built, buildMs);
+        }
       }
 
       NLogInfo("Going to load %d macro(s). Waiting ...", static_cast<int>(macros.size()));
@@ -622,7 +756,8 @@ int main(int argc, char ** argv)
         }
         const double elapsedMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - macroStart).count();
-        NLogInfo("Macro '%s' loaded in %.0f ms", macro.c_str(), elapsedMs);
+        const std::string loadPath = Ndmspc::NUtils::LastMacroLoadPath();
+        NLogInfo("Macro '%s' loaded in %.0f ms (%s)", macro.c_str(), elapsedMs, loadPath.c_str());
         ++loaded;
       }
 
@@ -634,7 +769,11 @@ int main(int argc, char ** argv)
       }
       if (!gDeferredMacros.empty()) {
         serv->SetActionResolver(&LoadDeferredMacro);
-        Ndmspc::gNdmspcToolLoader = &LoadAllDeferredMacros;
+        // A tool list loads only what it cannot otherwise describe; a tool with a group loads when
+        // the room is told to look at that group (the picker, `ndmspc/group`) or when one of its
+        // actions is called (the resolver above).
+        Ndmspc::gNdmspcToolLoader  = &LoadUndeclaredDeferredMacros;
+        Ndmspc::gNdmspcGroupLoader = &LoadGroupMacros;
       }
     }
 
@@ -657,9 +796,17 @@ int main(int argc, char ** argv)
     // A build step can ask for the tool catalog and leave: every macro is loaded here, the list is
     // built once, and the runtime serves it without loading a macro (see NMcpServer::BuildTools).
     if (!catalogPath.empty()) {
+      // `auto` (or `default`) writes it where every reader looks for it: the per-user tool cache,
+      // under the running ROOT's version. See NUtils::ToolCacheDir and NMcpServer::BuildTools, which
+      // resolve the same path.
+      if (catalogPath == "auto" || catalogPath == "default") {
+        catalogPath = Ndmspc::NUtils::ToolCacheDir() + "/tools.catalog.json";
+      }
       LoadAllDeferredMacros();
       Ndmspc::NMcpServer mcp(serv);
-      std::ofstream       out(catalogPath);
+      // The directory is generated state and may not exist yet on a machine that has never served.
+      gSystem->mkdir(gSystem->DirName(catalogPath.c_str()), kTRUE);
+      std::ofstream out(catalogPath);
       if (!out) {
         NLogError("Cannot write the tool catalog to '%s'", catalogPath.c_str());
         exit(1);

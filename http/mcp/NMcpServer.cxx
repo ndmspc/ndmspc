@@ -146,8 +146,12 @@ json NMcpServer::BuildTools() const
   // Deferred tools are served from the build-time catalog when one exists (see
   // `--write-tool-catalog`): `tools/list` is asked when a room opens, and loading every macro there
   // is what made an open pay for every tool. A macro still loads the first time one of its actions
-  // is called (the action resolver). With no catalog - a checkout, a macro being edited - the old
-  // behaviour is kept and the macros are loaded for the list, so dev mode sees every tool.
+  // is called (the action resolver), or when a client asks for it on purpose (`ndmspc/warmup`).
+  // With no catalog - a checkout, a macro being edited - the loader loads only the deferred macros
+  // that declare no tool group: a tool that names its actions is published from its placeholder, so
+  // its macro stays out of memory until it is selected, while a macro with nothing declared has to
+  // be run to be described at all. `make.sh install` writes the catalog, which is what makes the
+  // first listing complete without running anything.
   json        catalog = json::array();
   bool        haveCatalog = false;
   std::string catalogPath;
@@ -155,8 +159,9 @@ json NMcpServer::BuildTools() const
   const bool  forceEager = catalogPath == "none" || catalogPath == "off" || catalogPath == "0";
   if (forceEager) catalogPath.clear();
   if (catalogPath.empty() && !forceEager) {
-    catalogPath = NUtils::NdmspcRoot() + "/tools/.precompiled/" +
-                  std::to_string(gROOT->GetVersionInt()) + "/tools.catalog.json";
+    // Generated state, so it lives in the user directory beside the compiled libraries - not in the
+    // data root, which an installation may not let the server write and which holds what it ships.
+    catalogPath = NUtils::ToolCacheDir() + "/tools.catalog.json";
   }
   if (!catalogPath.empty()) {
     std::ifstream in(catalogPath);
@@ -185,9 +190,19 @@ json NMcpServer::BuildTools() const
   }
   else if (gNdmspcToolLoader != nullptr) {
     std::call_once(catalogLogged, []() {
-      NLogInfo("tool catalog: none, loading deferred macros on tools/list");
+      NLogInfo("tool catalog: none, loading the macros that declare no tool group");
     });
     gNdmspcToolLoader();
+  }
+
+  // A client that has just connected lists the tools so it can show them, and the room is already on a
+  // group by then - so load that group's macro here as well, exactly as picking it would. Without
+  // this the tool the room says it is looking at is the one still waiting to be compiled, and it
+  // loads only on its first Run. The group is the room's own (`state.group`), which the bootstrap
+  // derives when a client never picked one.
+  if (gNdmspcGroupLoader != nullptr) {
+    const std::string group = fServer->CurrentGroup();
+    if (!group.empty()) gNdmspcGroupLoader(group);
   }
   std::map<std::string, json> catalogByName;
   for (const auto & tool : catalog) {
