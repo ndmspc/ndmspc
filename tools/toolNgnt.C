@@ -2120,7 +2120,6 @@ void toolNgnt()
     Ndmspc::NRouteContext ctx(method, httpIn, httpOut, wsOut, objects);
 
     wsOut["group"] = "ndmspc/ngnt";
-    auto * server  = ctx.Server();
     auto * ngnt    = ctx.RequireObject<Ndmspc::NGnTree>(ctx.ObjectName("ngnt"));
     if (!ngnt || ngnt->IsZombie()) return;
     auto * nav = ctx.RequireObject<Ndmspc::NGnNavigator>(ctx.ObjectName("navigator"));
@@ -2372,7 +2371,6 @@ void toolNgnt()
     Ndmspc::NRouteContext ctx(method, httpIn, httpOut, wsOut, objects);
 
     wsOut["group"] = "ndmspc/ngnt";
-    auto * server  = ctx.Server();
     auto * ngnt    = ctx.RequireObject<Ndmspc::NGnTree>(ctx.ObjectName("ngnt"));
     if (!ngnt || ngnt->IsZombie()) return;
     auto * nav = ctx.RequireObject<Ndmspc::NGnNavigator>(ctx.ObjectName("navigator"));
