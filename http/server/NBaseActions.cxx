@@ -77,6 +77,14 @@ bool RegisterBaseActions()
       .control     = "pads",
       .explorer    = false, // a platform control: the room's own chrome drives it, no tool to offer
   });
+  Ndmspc::RegisterMcpTool("ndmspc/empty", {
+      .description = "Empty the room in place: every session and its drawings go, leaving a fresh empty "
+                     "room while the connection stays. The lighter half of `ndmspc/state` DELETE: the "
+                     "process, its sockets and the tool group's own defaults are kept.",
+      .methods     = {"DELETE"},
+      .control     = "empty",
+      .explorer    = false, // a platform control: the room's own chrome drives it, no tool to offer
+  });
 
   handlers["ndmspc/health"] = [](std::string method, json & /*httpIn*/, json & httpOut, json & wsOut,
                           std::map<std::string, TObject *> &) {
@@ -184,6 +192,33 @@ bool RegisterBaseActions()
 
     httpOut["result"]          = "success";
     httpOut["payload"]["pads"] = server->GetPads();
+  };
+
+  handlers["ndmspc/empty"] = [](std::string method, json & /*httpIn*/, json & httpOut, json & wsOut,
+                                std::map<std::string, TObject *> & /*inputs*/) {
+    auto server = Ndmspc::gNHttpServer;
+    if (server == nullptr) {
+      httpOut["result"] = "failure";
+      httpOut["error"]  = "No server to empty";
+      return;
+    }
+    if (method.find("DELETE") == std::string::npos) {
+      httpOut["result"] = "failure";
+      httpOut["error"]  = "Unsupported HTTP method for empty";
+      return;
+    }
+    server->ClearSessions();
+    // Every other viewer is still showing what the room just forgot: send the whole empty room with the
+    // answer. A DELETE on a node route posts `combinations`/`session`/`sessions` itself (see
+    // NHttpServer::ProcessRequest), but this action has no node, so it must state them here - without
+    // the session list a client keeps showing the session it had and points at nodes that are gone.
+    const json sessions                = server->SessionList();
+    wsOut["payload"]["combinations"]   = Ndmspc::NInstanceTree(server->GetCombinations()).ToTree();
+    wsOut["payload"]["session"]        = sessions["session"];
+    wsOut["payload"]["sessions"]       = sessions["sessions"];
+    wsOut["payload"]["pads"]           = server->GetPads();
+    httpOut["result"]                  = "success";
+    httpOut["message"]                 = "Room sessions and drawings cleared";
   };
 
   handlers["ndmspc/state"] = [](std::string method, json & httpIn, json & httpOut, json & wsOut,

@@ -492,6 +492,15 @@ class NHttpServer : public THttpServer {
   void         ClearHistory() { fWorkspace.Clear(); }
   /// @brief Clear the workspace history and remove all remaining input objects.
   void         ResetServer();
+  /**
+   * @brief Empty the room in place: drop every session (its steps and objects), its drawings, its
+   *        per-session workspace defaults and its names, then report the empty session to the router.
+   *
+   * Unlike {@link ResetServer} this keeps the process, the WebSocket connections, the tool group and
+   * the per-group schema defaults (`fWorkspaceByGroup`). It is the "clear the sessions" half of a
+   * reset, broadcast in place rather than followed by a reload.
+   */
+  void         ClearSessions();
 
   /// Whether a {@link ResetServer} is already running. Clearing the history replays the history's DELETE
   /// handlers, and a control tool's DELETE (the state action) resets the server itself: without this the

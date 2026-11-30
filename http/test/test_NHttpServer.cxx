@@ -130,6 +130,8 @@ TEST(NBaseActionsTest, RegistersTheServersOwnActionsAndNotTheDebugHelper)
   // The room's drawings: GET reports them, DELETE forgets them, so a view that clears them does not
   // have them handed back on its next visit.
   EXPECT_NE(handlers.find("ndmspc/pads"), handlers.end());
+  // Emptying the room in place: DELETE drops every session and drawing while the connection stays.
+  EXPECT_NE(handlers.find("ndmspc/empty"), handlers.end());
   // A combination written out as a macro the user can run locally: a read, so a room's whole
   // combination is handed on without anything being run again.
   EXPECT_NE(handlers.find("ndmspc/macro"), handlers.end());
@@ -149,6 +151,9 @@ TEST(NBaseActionsTest, RegistersTheServersOwnActionsAndNotTheDebugHelper)
   EXPECT_NE(tools.find("ndmspc/session"), tools.end());
   EXPECT_NE(tools.find("ndmspc/heartbeat"), tools.end());
   EXPECT_NE(tools.find("ndmspc/pads"), tools.end());
+  EXPECT_NE(tools.find("ndmspc/empty"), tools.end());
+  EXPECT_EQ(tools["ndmspc/empty"].control, "empty");
+  EXPECT_FALSE(tools["ndmspc/empty"].explorer);
   EXPECT_NE(tools.find("ndmspc/macro"), tools.end());
 
   // The debug echo helper is gone with the macro it used to live in: a macro that wants one
@@ -158,7 +163,7 @@ TEST(NBaseActionsTest, RegistersTheServersOwnActionsAndNotTheDebugHelper)
 
   // Registering twice is what a deployment that also loads the deprecated toolBase.C shim does.
   EXPECT_TRUE(Ndmspc::RegisterBaseActions());
-  EXPECT_EQ(handlers.size(), 10u);
+  EXPECT_EQ(handlers.size(), 11u);
 
   // A process that never wired a handler map is told so rather than crashing.
   Ndmspc::gNdmspcHttpHandlers = nullptr;
@@ -1034,6 +1039,64 @@ TEST(NHttpServerCombinationTest, ClearingASessionFreesItsOwnObjects)
   // And its drawings, which are the serialized objects (megabytes) and nothing else would drop: they
   // are what a room that cleared a session would otherwise go on serving and reporting for ever.
   EXPECT_FALSE(server->GetPads().contains(id)) << "the cleared session's drawings were left behind";
+
+  Ndmspc::gNdmspcMcpTools     = previousTools;
+  Ndmspc::gNdmspcHttpHandlers = nullptr;
+  delete server;
+}
+
+TEST(NHttpServerCombinationTest, EmptyingTheRoomDropsEverySessionAndDrawing)
+{
+  std::map<std::string, Ndmspc::NHttpFuncPtr> handlers;
+  handlers["ndmspc/ngnt/open"] = [](std::string method, json & in, json & out, json & wsOut,
+                                    std::map<std::string, TObject *> & objects) {
+    SessionObjectHandler("ngnt", method, in, out, wsOut, objects);
+  };
+  handlers["ndmspc/ngnt/reshape"] = [](std::string method, json & in, json & out, json & wsOut,
+                                       std::map<std::string, TObject *> & objects) {
+    SessionObjectHandler("navigator", method, in, out, wsOut, objects);
+  };
+
+  Ndmspc::gNdmspcHttpHandlers = &handlers;
+  Ndmspc::RegisterBaseActions();
+
+  auto * server = new Ndmspc::NHttpServer("", true, 10000, {}, /*startEngine=*/false);
+  server->SetHttpHandlers(handlers);
+
+  Ndmspc::NMcpToolMap   tools;
+  Ndmspc::NMcpToolMap * previousTools = Ndmspc::gNdmspcMcpTools;
+  tools["ndmspc/ngnt/open"]    = {};
+  tools["ndmspc/ngnt/reshape"] = {.dependsOn = {"ndmspc/ngnt/open"}};
+  Ndmspc::gNdmspcMcpTools      = &tools;
+
+  // Two sessions, each with a step of its own, objects and drawings.
+  const json first  = json::parse(RequestJson(server, "POST", "ndmspc/ngnt/open", {{"file", "a.root"}}));
+  const json second = json::parse(RequestJson(server, "POST", "ndmspc/ngnt/open", {{"file", "b.root"}}));
+  const std::string idA = first["combination"]["id"];
+  const std::string idB = second["combination"]["id"];
+  ASSERT_FALSE(idA.empty()) << first.dump();
+  ASSERT_FALSE(idB.empty()) << second.dump();
+  ASSERT_NE(idA, idB) << "the two opens did not start two sessions";
+  RequestJson(server, "POST", "ndmspc/ngnt/reshape", {{"binningName", "x"}, {"path", json::array({idA})}});
+  RequestJson(server, "POST", "ndmspc/ngnt/reshape", {{"binningName", "y"}, {"path", json::array({idB})}});
+  ASSERT_EQ(server->SessionList()["sessions"].size(), 2u);
+  ASSERT_TRUE(server->GetPads().contains(idA));
+  ASSERT_TRUE(server->GetPads().contains(idB));
+
+  // The light reset: one DELETE, no process restart, no reload.
+  const json emptied = json::parse(RequestJson(server, "DELETE", "ndmspc/empty", json::object()));
+  EXPECT_TRUE(emptied.value("result", std::string()) == "success") << emptied.dump();
+
+  // No sessions left, and none of their steps in the tree.
+  EXPECT_TRUE(Ndmspc::NInstanceTree(server->GetCombinations()).Roots().empty()) << server->GetCombinations().dump();
+  EXPECT_TRUE(server->SessionList()["sessions"].empty());
+  // Every session's drawings are gone with it.
+  EXPECT_TRUE(server->GetPads().empty()) << server->GetPads().dump();
+  // And each step's objects were freed through the replayed DELETE of its own session.
+  EXPECT_EQ(server->GetObjectsMap().count("ngnt@" + idA), 0u) << "session A's file object was left behind";
+  EXPECT_EQ(server->GetObjectsMap().count("navigator@" + idA), 0u) << "session A's step object was left behind";
+  EXPECT_EQ(server->GetObjectsMap().count("ngnt@" + idB), 0u) << "session B's file object was left behind";
+  EXPECT_EQ(server->GetObjectsMap().count("navigator@" + idB), 0u) << "session B's step object was left behind";
 
   Ndmspc::gNdmspcMcpTools     = previousTools;
   Ndmspc::gNdmspcHttpHandlers = nullptr;
