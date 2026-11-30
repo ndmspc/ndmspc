@@ -367,3 +367,38 @@ if [[ $WITH_TEST == true ]]; then
   # Run ctest directly to avoid make's shell quoting of ARGS
   eval "ctest ${TEST_ARGS} ${TEST_EXCLUDE_ARGS}"
 fi
+
+# An install leaves the tool macros under share/ndmspc/tools, where the server looks for them. Give
+# them the same treatment the image does: compile (or reuse) their ACLiC libraries and write the MCP
+# tool catalog, so `tools/list` describes every tool without running one, and a selected tool loads
+# from its library instead of being interpreted. ACLiC itself skips a macro whose source is not newer
+# than its library, so a second run only rebuilds what changed.
+#
+# Skipped, with a note, when the toolchain is not on PATH: a build must still succeed where ROOT or
+# the fresh binary is unavailable (a stripped CI shell, a container that only compiles).
+if [[ -n "$MY_MAKE_OPTS" && "$MY_MAKE_OPTS" == *install* ]]; then
+  TOOL_DIR="${PROJECT_DIR}/share/ndmspc/tools"
+  if ! command -v root >/dev/null 2>&1; then
+    echo "Skipping tool macro precompilation: 'root' is not in PATH."
+  elif [[ ! -d "$TOOL_DIR" ]]; then
+    echo "Skipping tool macro precompilation: '${TOOL_DIR}' does not exist."
+  elif [[ ! -x "${PROJECT_DIR}/bin/ndmspc-server" ]]; then
+    echo "Skipping tool macro precompilation: '${PROJECT_DIR}/bin/ndmspc-server' was not installed."
+  else
+    echo "Precompiling tool macros and writing the tool catalog ..."
+    # The plain tool libraries are CMake targets (`ndmspc-tool-libraries`), so they are built first.
+    # They are generated state and live in the per-user directory (`$NDMSPC_USER_DIR`, else
+    # `~/.local/share/ndmspc`, per ROOT version) - not in the installed tree, which holds only what
+    # the installation ships and may be read-only after a root install. The script resolves that
+    # directory itself and copies the CMake output in, so nothing needs to be placed by hand.
+    #
+    # The installed binary is put on PATH for the catalog step, which it writes.
+    PATH="${PROJECT_DIR}/bin:${PATH}" \
+      NDMSPC_CMAKE_BUILD_DIR="${PROJECT_DIR}/build" \
+      NDMSPC_ROOT="${PROJECT_DIR}/share/ndmspc" \
+      ROOT_INCLUDE_PATH="${PROJECT_DIR}/include:${ROOT_INCLUDE_PATH:-}" \
+      LD_LIBRARY_PATH="${PROJECT_DIR}/lib:${PROJECT_DIR}/lib64:${LD_LIBRARY_PATH:-}" \
+      "${PROJECT_DIR}/share/ndmspc/scripts/precompile-macros.sh" --build-libs "${TOOL_DIR}" || \
+      echo "Warning: tool macro precompilation failed; the server will interpret them instead."
+  fi
+fi

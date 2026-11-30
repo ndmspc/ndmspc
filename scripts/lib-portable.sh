@@ -11,6 +11,11 @@
 # Absolute path of an existing path, resolving symlinks and `..` without requiring the
 # file itself to be a symlink: `readlink -m` on GNU, plain `cd`+`pwd -P` on Darwin (which
 # has no `readlink -m`; its `readlink -f` also needs every component to exist).
+#
+# Every `cd` here redirects its *stdout*, and that is not decoration: with `CDPATH` set (a shell
+# profile that adds `.` or a projects directory is the common case) bash's `cd` prints the directory
+# it moved to, so `$(cd x && pwd -P)` captures two lines and every path built from it is corrupt -
+# which is how a build produced an empty manifest. `1>/dev/null` keeps `pwd`'s answer the only output.
 ndmspc_realpath() {
   local path=$1
   if readlink -m / >/dev/null 2>&1; then
@@ -21,12 +26,12 @@ ndmspc_realpath() {
   # split off first so resolving the directory still works.
   local dir base
   if [ -d "$path" ]; then
-    (cd "$path" >/dev/null && pwd -P)
+    (cd "$path" 1>/dev/null && pwd -P)
     return
   fi
   dir=$(dirname "$path")
   base=$(basename "$path")
-  (cd "$dir" >/dev/null 2>&1 && printf '%s/%s\n' "$(pwd -P)" "$base")
+  (cd "$dir" 1>/dev/null 2>&1 && printf '%s/%s\n' "$(pwd -P)" "$base")
 }
 
 # Number of CPUs, for `make -j`.
@@ -60,3 +65,25 @@ ndmspc_stat_size_mtime() {
     stat -f '%z %m' "$file"
   fi
 }
+
+# The linker flags that build a shared library: `-shared` on Linux, `-dynamiclib` on macOS (`-shared`
+# is accepted by some Darwin toolchains but is not the documented spelling, and the file it produces
+# is a `.dylib` there). `-fPIC` is harmless on both.
+ndmspc_shared_lib_flags() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    printf '%s\n' "-dynamiclib" "-fPIC"
+  else
+    printf '%s\n' "-shared" "-fPIC"
+  fi
+}
+
+# The suffix a shared library carries on this platform. ROOT loads either, but a build should name
+# what it produces.
+ndmspc_shared_lib_suffix() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    printf '%s\n' "dylib"
+  else
+    printf '%s\n' "so"
+  fi
+}
+

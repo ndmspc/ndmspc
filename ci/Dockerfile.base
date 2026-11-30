@@ -23,6 +23,15 @@ RUN scripts/make.sh clean rpm taxi
 # carry the libraries into the runtime stage. Compile from the installed path (`/usr/share/ndmspc`)
 # so the ACLiC dictionary's relative macro path exists in the runtime image too; the runtime image
 # gets no compiler and only refreshes the manifest against the macros the RPM installed.
+#
+# `--build-libs` also produces the plain `NdmspcTool<Tool>.so` libraries through the CMake target the
+# build already defines. They are what the server loads: an ACLiC library costs seconds per load (ROOT
+# re-parses the macro's source), a plain one milliseconds - so they must be in the image, not built by
+# the server, which has no compiler there.
+#
+# They are written to `/usr/share/ndmspc/tools/.precompiled` here (`--beside`) and copied below into
+# the runtime image's user directory: generated files belong there at run time (`NUtils::ToolCacheDir`),
+# and an image ships them for the account it runs as (`USER 1000`, i.e. ~user/.local/share/ndmspc).
 RUN mkdir -p /usr/share/ndmspc && \
     rm -rf /usr/share/ndmspc/macros /usr/share/ndmspc/tools && \
     cp -a /builder/macros /usr/share/ndmspc/macros && \
@@ -30,7 +39,8 @@ RUN mkdir -p /usr/share/ndmspc && \
     cd /usr/share/ndmspc && \
     ROOT_INCLUDE_PATH=/builder/build/include:/builder/include \
     LD_LIBRARY_PATH=/builder/lib:/builder/lib64 \
-    /builder/scripts/precompile-macros.sh tools
+    NDMSPC_CMAKE_BUILD_DIR=/builder/build \
+    /builder/scripts/precompile-macros.sh --build-libs --beside tools
 # RUN git clone https://gitlab.com/ndmspc/ndmspc-ui.git && \
 #   cd ndmspc-ui && npm install && npm run build && \
 #   rm -rf node_modules ~/.npm /tmp/*
@@ -69,11 +79,19 @@ RUN --mount=type=bind,from=builder,source=/builder/build/RPMS/x86_64,target=/rpm
   mkdir -p /ndmspc && \
   chown -R ${MY_USER}:${MY_USER} /ndmspc
 
-# The libraries were compiled in the builder stage. Refresh their manifest against the macros the
-# RPM just installed (their size/mtime), so ExecMacro can use the cache; a ROOT-version or file
-# mismatch makes the server interpret the macro instead.
-COPY --from=builder /usr/share/ndmspc/tools/.precompiled /usr/share/ndmspc/tools/.precompiled
-RUN /usr/share/ndmspc/scripts/precompile-macros.sh --manifest-only
+# The libraries were compiled in the builder stage. They are generated state, so they go in the
+# account's own directory - `<home>/.local/share/ndmspc/tools/<root>` - which is where the server looks
+# (`NUtils::ToolCacheDir`); the macro tree only holds what the installation ships. The manifest is then
+# refreshed against the macros the RPM installed (their size/mtime), so ExecMacro accepts the shipped
+# libraries; a ROOT-version or file mismatch makes it interpret the macro instead.
+#
+# The COPY keeps the `.precompiled/<root>/` layout the builder wrote, so the version directory the
+# server derives is the one the libraries are already in.
+ARG NDMSPC_USER_DATA=/home/user/.local/share/ndmspc
+COPY --from=builder /usr/share/ndmspc/tools/.precompiled ${NDMSPC_USER_DATA}/tools/
+RUN NDMSPC_USER_DIR=${NDMSPC_USER_DATA} \
+      /usr/share/ndmspc/scripts/precompile-macros.sh --manifest-only && \
+    chown -R ${MY_USER}:${MY_USER} ${NDMSPC_USER_DATA}
 # ENV ROOT_INCLUDE_PATH="/usr/include/ndmspc:/usr/include/root"
 USER 1000
 WORKDIR /ndmspc
