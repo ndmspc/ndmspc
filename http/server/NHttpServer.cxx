@@ -3254,6 +3254,34 @@ TObject * NHttpServer::GetInputObject(const std::string & name)
   return nullptr;
 }
 
+void NHttpServer::ClearSessions()
+{
+  /// A reset is a lockstep replay: clearing the history runs each step's DELETE as its own session, so
+  /// an entry that is itself a control DELETE (the state action) must not re-enter. Same guard as
+  /// ResetServer.
+  if (fResetting) return;
+  fResetting = true;
+  // Replays every step's DELETE as its own session (see NWorkspace::RemoveEntryByNode) and empties
+  // fWorkspace/fState/fCombinations - the tree of sessions goes with it.
+  ClearHistory();
+  // What a session was described by, besides its steps: its drawings (serialized objects - megabytes),
+  // its per-session schema defaults and its name. The per-group defaults go too: the Inspector reads an
+  // `open` default from them, and an emptied room must show its forms at their own defaults rather than
+  // the file the last session had open. The room's selected tool group is kept.
+  fPads = json::object();
+  fWorkspaceBySession.clear();
+  fWorkspaceByGroup.clear();
+  fSessionNames.clear();
+  fCurrentSession.clear();
+  fCurrentInstance.clear();
+  TrimHeap();
+  fResetting = false;
+  // A DELETE request does not report on its own (dispatch only pushes after POST/PATCH), so overwrite
+  // the router's stored snapshot with the empty one here: a room that later scales to zero must not
+  // restore the sessions this just dropped.
+  RoomSessionPush();
+}
+
 void NHttpServer::ResetServer()
 {
   ///
