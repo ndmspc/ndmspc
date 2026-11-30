@@ -87,6 +87,10 @@ base-image-test:
     - tags
     - develop
 
+# Only the source RPM is built here: COPR compiles the package on its own builders, one per
+# target, so a local `rpmbuild -ba` would just repeat that work (and its binaries would be
+# discarded - only build/SRPMS is uploaded). `make srpm` runs `rpmbuild -ts`, which packages
+# the tarball and the spec without configuring or compiling the project.
 build-rpm-copr:
   stage: deploy
   tags:
@@ -96,7 +100,7 @@ build-rpm-copr:
   script:
     - export COPR_LOGIN COPR_TOKEN COPR_USER
     - scripts/copr.sh $COPR_DEBUG
-    - scripts/make.sh rpm
+    - scripts/make.sh srpm
     # Pre-release tags (v1.4.0-rc51) go to testing, final tags (v1.4.2) to stable.
     - if [[ "${CI_COMMIT_REF_NAME#v}" == *-* ]]; then copr-cli build ndmspc/testing build/SRPMS/*.src.rpm --nowait; else copr-cli build ndmspc/stable build/SRPMS/*.src.rpm --nowait; fi
   only:

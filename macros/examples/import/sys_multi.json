@@ -3,21 +3,9 @@
   "outFile": "PAR_ngnt_sys.root",
   "histoBins": 100,
   "parameter": {
-    "Yield": {
+    "YieldCorrectedStat": {
       "bins": 200
-    },
-    "Yield_Raw": {
-      "bins": 200
-    },
-    "Mean": {},
-    "Sigma": {
-      "bins": 150
-    },
-    "Chi2_NDF": {},
-    "SBRatio": {},
-    "Significance": {},
-    "Purity": {},
-    "Yield_Closure": {}
+    }
   },
   "ref": {
     "dca": { "bin": 3 },
@@ -38,6 +26,7 @@
     "bgNorm": ["bgNorm"],
     "fitFun": ["fitFun"],
     "fitRange": ["fitRange"],
-    "det": ["dca","ncls","vtzx"]
+    "track": ["dca","ncls"],
+    "signal": ["bg","bgNorm","fitFun","fitRange"]
   }
 }
