@@ -1046,7 +1046,22 @@ function(NdmspcToolLibrary TARGET MACRO OUTPUT_DIR DEPLIBS)
   add_library(${TARGET} SHARED "${MACRO}")
   # The macro defines `<stem>()` at global scope, which the loader calls by name.
   target_link_libraries(${TARGET} ${ROOT_LIBRARIES} ${DEPLIBS})
-  include_directories(${ROOT_INCLUDE_DIR})
+  # The macro includes ndmspc's public headers, which pull in `<nlohmann/json.hpp>` (NLogger -> json),
+  # so the third-party include directories every other target declares are needed here too: ROOT's
+  # own include dir does not contain them. `include_directories(${ROOT_INCLUDE_DIR})` was not enough,
+  # and only looked like it was because `<nlohmann/json.hpp>` happens to sit in `/usr/include` on
+  # Fedora - a default search path. On macOS it is in `/opt/homebrew/include`, which is not, so the
+  # build stopped with "fatal error: 'nlohmann/json.hpp' file not found".
+  #
+  # Target-scoped rather than `include_directories()`: that one is directory-scoped and would quietly
+  # add these to every target built in this directory.
+  target_include_directories(${TARGET} PRIVATE
+    ${ROOT_INCLUDE_DIRS}
+    ${NLOHMANN_JSON_INCLUDE_DIRS}
+    ${HTTPLIB_INCLUDE_DIRS}
+    ${JWT_CPP_INCLUDE_DIRS}
+    ${OpenSSL_INCLUDE_DIRS}
+    ${OPENTELEMETRY_CPP_INCLUDE_DIRS})
   # ROOT's own libraries live in its libdir (lib64/root on Fedora), which is not a default search
   # path: the top-level `link_directories` is scoped to where it was set, so this target needs it too.
   target_link_directories(${TARGET} PRIVATE ${ROOT_LIBRARY_DIR})
